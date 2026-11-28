@@ -62,8 +62,16 @@ public enum LogAnalytics {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty && !$0.hasPrefix("/") }) ?? ""
 
-        // Ignore short acknowledgements like "はい", "ok", "pushして"
-        guard cleaned.count >= 10 else { return nil }
+        // Ignore short acknowledgements or generic replies
+        let trivialPhrases: Set<String> = [
+            "はい、おねがいします。", "はい、お願いします。", "はいお願いします",
+            "修正をお願いします。", "修正をお願いします", "お願いします。", "お願いします",
+            "ありがとう", "ありがとうございます", "ありがとうございます。",
+            "pushして", "ok", "okay", "yes", "done", "continue", "続けて", "一旦続けてください。"
+        ]
+        guard cleaned.count >= 14, !trivialPhrases.contains(cleaned.lowercased()) else {
+            return nil
+        }
         let limit = 60
         if cleaned.count > limit {
             return String(cleaned.prefix(limit)) + "…"

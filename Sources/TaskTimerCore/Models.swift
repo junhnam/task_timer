@@ -215,6 +215,7 @@ public struct ResumeOffer: Codable, Sendable, Equatable {
     public let stopReason: StopReason
     public let stoppedAt: Date
     public var hasNotified: Bool
+    public var allowAutoResume: Bool
 
     public init(
         id: UUID = UUID(),
@@ -222,7 +223,8 @@ public struct ResumeOffer: Codable, Sendable, Equatable {
         projectNames: [String],
         stopReason: StopReason,
         stoppedAt: Date,
-        hasNotified: Bool = false
+        hasNotified: Bool = false,
+        allowAutoResume: Bool = true
     ) {
         self.id = id
         self.projectIds = projectIds
@@ -230,6 +232,7 @@ public struct ResumeOffer: Codable, Sendable, Equatable {
         self.stopReason = stopReason
         self.stoppedAt = stoppedAt
         self.hasNotified = hasNotified
+        self.allowAutoResume = allowAutoResume
     }
 }
 

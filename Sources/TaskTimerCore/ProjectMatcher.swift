@@ -33,6 +33,52 @@ public enum ProjectMatcher {
             .lowercased()
     }
 
+    /// Returns true if the given path is a broad container folder (such as home, Documents, Desktop,
+    /// or a non-git parent directory of another registered project) that must NOT be bound to a single project.
+    public static func isGenericContainerPath(
+        _ rawPath: String,
+        existingProjects: [Project] = [],
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let norm = normalizePath(rawPath)
+        if norm.isEmpty || norm == "/" { return true }
+
+        // If the folder itself is a concrete git repository, it is a specific project root
+        let gitPath = URL(fileURLWithPath: norm).appendingPathComponent(".git").path
+        if fileManager.fileExists(atPath: gitPath) {
+            return false
+        }
+
+        let home = normalizePath(NSHomeDirectory())
+        let genericNames = [
+            home,
+            "\(home)/Documents",
+            "\(home)/ドキュメント",
+            "\(home)/Desktop",
+            "\(home)/デスクトップ",
+            "\(home)/Downloads",
+            "\(home)/ダウンロード",
+            "/tmp",
+            "/private/tmp",
+            "/Users"
+        ].map(normalizePath)
+        if genericNames.contains(norm) {
+            return true
+        }
+
+        // If this non-git path is a parent of any existing project's workspacePath, treat it as a container folder
+        for project in existingProjects {
+            for existingPath in project.workspacePaths {
+                let normExisting = normalizePath(existingPath)
+                if normExisting != norm && normExisting.hasPrefix(norm + "/") {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
     /// Attempts to match an existing non-archived project from filesystem paths or user prompt text.
     public static func match(
         projects: [Project],
@@ -44,12 +90,13 @@ public enum ProjectMatcher {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .map(normalizePath)
 
-        // 1. Workspace path match (exact or subpath, longest registered path wins)
+        // 1. Workspace path match (exact or subpath, longest registered path wins; skip generic containers)
         var bestPathMatch: (project: Project, length: Int)?
         for project in activeProjects {
             for registered in project.workspacePaths {
                 let normReg = normalizePath(registered)
                 guard !normReg.isEmpty else { continue }
+                if isGenericContainerPath(normReg, existingProjects: activeProjects) { continue }
                 for input in normalizedInputPaths {
                     if input == normReg || input.hasPrefix(normReg + "/") {
                         if bestPathMatch == nil || normReg.count > bestPathMatch!.length {

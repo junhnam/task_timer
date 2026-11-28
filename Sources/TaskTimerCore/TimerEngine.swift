@@ -964,7 +964,8 @@ public final class TimerEngine: @unchecked Sendable {
             let currentIdleLimit = idleTimeoutSeconds
             let projects = try store.fetchProjects(includeArchived: false)
             let projectMap = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
-            var newlyAutoStoppedProjects: [(UUID, String)] = []
+            var newlyAutoStoppedManualProjects: [(UUID, String)] = []
+            var newlyAutoStoppedAIProjects: [(UUID, String)] = []
             var didStateChange = false
 
             for (key, var runtime) in activeRuntimes {
@@ -1021,6 +1022,7 @@ public final class TimerEngine: @unchecked Sendable {
                 let userRecentlyActive = tracksUserInput && (osIdleSeconds < currentIdleLimit)
 
                 if !aiRecentlyActive && !userRecentlyActive {
+                    let wasUserDriven = isUserDriven(runtime.session.triggerSource)
                     let stopAt = effectiveLastActivity(
                         for: runtime,
                         now: now,
@@ -1030,24 +1032,38 @@ public final class TimerEngine: @unchecked Sendable {
                     let closed = try stopKeyLocked(key: key, reason: .idleTimeout, at: stopAt)
                     if let pid = closed?.projectId,
                        let project = try store.fetchProject(id: pid) {
-                        newlyAutoStoppedProjects.append((pid, project.name))
+                        if wasUserDriven {
+                            newlyAutoStoppedManualProjects.append((pid, project.name))
+                        } else {
+                            newlyAutoStoppedAIProjects.append((pid, project.name))
+                        }
                     }
                     didStateChange = true
                 }
             }
 
-            if !newlyAutoStoppedProjects.isEmpty {
+            // Only user-driven (manual) sessions are eligible for PC-activity auto-resume.
+            // AI-triggered sessions must resume ONLY when that project's AI activity (or associated app) resumes,
+            // preventing old AI projects from erroneously restarting when the user starts a different AI task.
+            if !newlyAutoStoppedManualProjects.isEmpty {
                 recordResumeOfferLocked(
-                    projects: newlyAutoStoppedProjects,
+                    projects: newlyAutoStoppedManualProjects,
                     reason: .idleTimeout,
-                    stoppedAt: now
+                    stoppedAt: now,
+                    allowAutoResume: true
                 )
-                // Only arm auto-resume on user return when the user was actually away (OS idle).
-                // If an AI session quietly auto-stopped while the user was actively using another app,
-                // do NOT immediately auto-resume on the next tick (prevents restart loop).
                 if activeRuntimes.isEmpty && osIdleSeconds >= currentIdleLimit {
                     awaitingUserReturnForResumeOffer = true
                 }
+            } else if !newlyAutoStoppedAIProjects.isEmpty {
+                recordResumeOfferLocked(
+                    projects: newlyAutoStoppedAIProjects,
+                    reason: .idleTimeout,
+                    stoppedAt: now,
+                    allowAutoResume: false
+                )
+                // Do not auto-restart AI projects purely on mouse/keyboard movement
+                awaitingUserReturnForResumeOffer = false
             }
 
             // Detect user activity returning right after an auto-stop (idle, sleep, or screen lock)
@@ -1058,7 +1074,7 @@ public final class TimerEngine: @unchecked Sendable {
                 let userReturned = (osIdleSeconds < 5.0) || (osIdleSeconds + 1.0 < lastObservedOSIdleSeconds)
                 if userReturned {
                     let gap = now.timeIntervalSince(offer.stoppedAt)
-                    if settings.autoResumeOnReturn && gap <= TimeInterval(settings.autoResumeMaxGapSeconds) {
+                    if offer.allowAutoResume && settings.autoResumeOnReturn && gap <= TimeInterval(settings.autoResumeMaxGapSeconds) {
                         let ids = offer.projectIds
                         clearResumeOfferLocked()
                         var resumedIds: [UUID] = []
@@ -1121,15 +1137,23 @@ public final class TimerEngine: @unchecked Sendable {
             guard settings.stopOnSleepAndLock else { return false }
             let now = clock.now
             let closed = try stopAllLocked(reason: reason, at: now)
-            var stoppedProjects: [(UUID, String)] = []
+            var manualStopped: [(UUID, String)] = []
+            var aiStopped: [(UUID, String)] = []
             for session in closed {
                 if let pid = session.projectId, let project = try store.fetchProject(id: pid) {
-                    stoppedProjects.append((pid, project.name))
+                    if isUserDriven(session.triggerSource) {
+                        manualStopped.append((pid, project.name))
+                    } else {
+                        aiStopped.append((pid, project.name))
+                    }
                 }
             }
-            if !stoppedProjects.isEmpty {
-                recordResumeOfferLocked(projects: stoppedProjects, reason: reason, stoppedAt: now)
+            if !manualStopped.isEmpty {
+                recordResumeOfferLocked(projects: manualStopped, reason: reason, stoppedAt: now, allowAutoResume: true)
                 awaitingUserReturnForResumeOffer = true
+            } else if !aiStopped.isEmpty {
+                recordResumeOfferLocked(projects: aiStopped, reason: reason, stoppedAt: now, allowAutoResume: false)
+                awaitingUserReturnForResumeOffer = false
             }
             return !closed.isEmpty
         }
@@ -1140,7 +1164,7 @@ public final class TimerEngine: @unchecked Sendable {
 
     public func handleWake() {
         withLock {
-            if resumeOffer != nil && activeRuntimes.isEmpty {
+            if let offer = resumeOffer, offer.allowAutoResume, activeRuntimes.isEmpty {
                 awaitingUserReturnForResumeOffer = true
             }
         }
@@ -1443,19 +1467,25 @@ public final class TimerEngine: @unchecked Sendable {
             throw TaskTimerError.invalidInput("Project name must not be empty.")
         }
 
+        let allExisting = try store.fetchProjects(includeArchived: true)
+        let safeWorkspacePath: String?
+        if let workspacePath, !workspacePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let norm = ProjectMatcher.normalizePath(workspacePath)
+            safeWorkspacePath = ProjectMatcher.isGenericContainerPath(norm, existingProjects: allExisting) ? nil : norm
+        } else {
+            safeWorkspacePath = nil
+        }
+
         if var existing = try store.fetchProject(named: trimmed) {
             var changed = false
             if existing.isArchived {
                 existing.isArchived = false
                 changed = true
             }
-            if let workspacePath, !workspacePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let norm = ProjectMatcher.normalizePath(workspacePath)
-                if !existing.workspacePaths.contains(norm) {
-                    existing.workspacePaths.append(norm)
-                    existing.workspacePaths.sort()
-                    changed = true
-                }
+            if let norm = safeWorkspacePath, !existing.workspacePaths.contains(norm) {
+                existing.workspacePaths.append(norm)
+                existing.workspacePaths.sort()
+                changed = true
             }
             for kw in keywords {
                 let t = kw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1476,9 +1506,8 @@ public final class TimerEngine: @unchecked Sendable {
             throw TaskTimerError.projectNotFound(trimmed)
         }
 
-        let all = try store.fetchProjects(includeArchived: true)
-        let colorHex = ProjectColorPalette.colorHex(forIndex: all.count)
-        let paths = workspacePath.map { [ProjectMatcher.normalizePath($0)].filter { !$0.isEmpty } } ?? []
+        let colorHex = ProjectColorPalette.colorHex(forIndex: allExisting.count)
+        let paths = safeWorkspacePath.map { [$0] } ?? []
         let cleanKeywords = Array(Set(keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
         let now = clock.now
         let created = Project(
@@ -1592,7 +1621,8 @@ public final class TimerEngine: @unchecked Sendable {
     private func recordResumeOfferLocked(
         projects: [(UUID, String)],
         reason: StopReason,
-        stoppedAt: Date
+        stoppedAt: Date,
+        allowAutoResume: Bool = true
     ) {
         if var existing = resumeOffer, !existing.hasNotified {
             var existingSet = Set(existing.projectIds)
@@ -1601,6 +1631,7 @@ public final class TimerEngine: @unchecked Sendable {
                 existing.projectNames.append(name)
                 existingSet.insert(pid)
             }
+            existing.allowAutoResume = existing.allowAutoResume || allowAutoResume
             resumeOffer = existing
         } else {
             resumeOffer = ResumeOffer(
@@ -1608,7 +1639,8 @@ public final class TimerEngine: @unchecked Sendable {
                 projectNames: projects.map(\.1),
                 stopReason: reason,
                 stoppedAt: stoppedAt,
-                hasNotified: false
+                hasNotified: false,
+                allowAutoResume: allowAutoResume
             )
         }
     }

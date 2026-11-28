@@ -664,4 +664,62 @@ final class TaskTimerTests: XCTestCase {
         // Duplicates must be deduplicated
         XCTAssertEqual(items.filter { $0 == "PR: Add date-based log summaries" }.count, 1)
     }
+
+    func testAITriggeredSessionDoesNotAutoResumeOnGenericPCActivity() throws {
+        let settings = AutoControlSettings(idleTimeoutSeconds: 300, autoResumeOnReturn: true, autoResumeMaxGapSeconds: 3600)
+        let (engine, _, clock) = try makeEngine(idleTimeout: 300, settings: settings)
+        let oldProj = try engine.createProject(name: "task_timer", keywords: ["task_timer"])
+
+        // 1. AI runs oldProj, finishes turn, user walks away for 20 minutes -> idle_timeout stops oldProj
+        _ = try engine.handleAIActivity(conversationId: "conv-old", prompt: "task_timer implementation", markTurnActive: true)
+        clock.advance(by: 120)
+        engine.handleAITurnEnd(conversationId: "conv-old")
+
+        clock.advance(by: 300)
+        try engine.evaluateTick(osIdleSeconds: 300)
+        XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 0)
+
+        // 2. User returns to Mac and moves mouse/keyboard (osIdle = 0)
+        // Because oldProj was AI-triggered, generic PC activity must NOT auto-resume oldProj!
+        clock.advance(by: 1200)
+        try engine.evaluateTick(osIdleSeconds: 0)
+        XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 0)
+
+        // 3. User starts a DIFFERENT AI task ("github-security-audit") -> ONLY the new project runs
+        _ = try engine.resolveAIConversation(
+            conversationId: "conv-sec",
+            projectName: "github-security-audit",
+            createIfMissing: true
+        )
+        let snap = try engine.statusSnapshot()
+        XCTAssertEqual(snap.activeSessions.count, 1)
+        XCTAssertEqual(snap.activeSessions.first?.projectName, "github-security-audit")
+        XCTAssertEqual(snap.projects.first(where: { $0.id == oldProj.id })?.isRunning, false)
+    }
+
+    func testGenericParentDirectoryIsNeverRegisteredAsWorkspacePath() throws {
+        let (engine, _, _) = try makeEngine()
+        let home = ProjectMatcher.normalizePath(NSHomeDirectory())
+        let docsDir = "\(home)/Documents"
+
+        // Child project registered under a custom parent directory
+        _ = try engine.createProject(name: "ChildApp", workspacePaths: ["/tmp/workroot/child_app"])
+
+        // Resolving a new project with ~/Documents or a non-git parent directory must NOT store that broad container path
+        let res1 = try engine.resolveAIConversation(
+            conversationId: "conv-g1",
+            projectName: "SecurityAudit",
+            workspacePath: docsDir,
+            createIfMissing: true
+        )
+        XCTAssertTrue(res1.project.workspacePaths.isEmpty)
+
+        let res2 = try engine.resolveAIConversation(
+            conversationId: "conv-g2",
+            projectName: "ParentAttempt",
+            workspacePath: "/tmp/workroot",
+            createIfMissing: true
+        )
+        XCTAssertTrue(res2.project.workspacePaths.isEmpty)
+    }
 }

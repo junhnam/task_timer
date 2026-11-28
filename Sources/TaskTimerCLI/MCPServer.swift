@@ -99,7 +99,7 @@ final class MCPStdioServer {
                         ],
                         "workspace_path": [
                             "type": "string",
-                            "description": "Optional workspace directory path to associate with this project for future automatic detection."
+                            "description": "Optional dedicated project/repository directory path (do NOT pass generic parent directories like ~/Documents or home)."
                         ],
                         "keywords": [
                             "type": "array",
