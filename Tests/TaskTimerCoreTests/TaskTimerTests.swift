@@ -808,4 +808,61 @@ final class TaskTimerTests: XCTestCase {
         XCTAssertEqual(snapA.grandTotalSeconds, 1400)
         XCTAssertEqual(snapB.grandTotalSeconds, 1400)
     }
+
+    func testLocalHTTPServerSecurityRejectsUnauthorizedCSRFAndOversizedDateRange() throws {
+        let (engine, _, _) = try makeEngine()
+        let server = LocalHTTPServer(engine: engine, port: 0, authToken: "sec-token-123")
+        try server.start()
+        defer { server.stop() }
+
+        let port = server.actualPort
+
+        func statusCode(for req: URLRequest) throws -> Int {
+            let sem = DispatchSemaphore(value: 0)
+            final class StatusBox: @unchecked Sendable {
+                var code: Int = 0
+                var err: Error?
+            }
+            let box = StatusBox()
+            URLSession.shared.dataTask(with: req) { _, resp, err in
+                box.code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                box.err = err
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 5)
+            if let err = box.err { throw err }
+            return box.code
+        }
+
+        // 1. Missing Authorization -> 401
+        let unauthReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/v1/status")!)
+        XCTAssertEqual(try statusCode(for: unauthReq), 401)
+
+        // 2. Wrong Authorization -> 401
+        var wrongAuth = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/v1/status")!)
+        wrongAuth.setValue("Bearer wrong-token", forHTTPHeaderField: "Authorization")
+        XCTAssertEqual(try statusCode(for: wrongAuth), 401)
+
+        // 3. Cross-origin Origin header -> 403
+        var csrfReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/v1/projects")!)
+        csrfReq.httpMethod = "POST"
+        csrfReq.setValue("Bearer sec-token-123", forHTTPHeaderField: "Authorization")
+        csrfReq.setValue("https://evil.example", forHTTPHeaderField: "Origin")
+        csrfReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        csrfReq.httpBody = Data("{\"name\":\"Injected\"}".utf8)
+        XCTAssertEqual(try statusCode(for: csrfReq), 403)
+
+        // 4. Non-JSON Content-Type on POST -> 415
+        var textReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/v1/projects")!)
+        textReq.httpMethod = "POST"
+        textReq.setValue("Bearer sec-token-123", forHTTPHeaderField: "Authorization")
+        textReq.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+        textReq.httpBody = Data("{\"name\":\"PlainCSRF\"}".utf8)
+        XCTAssertEqual(try statusCode(for: textReq), 415)
+
+        // 5. Oversized date range on /api/v1/logs -> 400
+        var hugeRange = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/v1/logs?from=2020-01-01&to=2026-11-28")!)
+        hugeRange.setValue("Bearer sec-token-123", forHTTPHeaderField: "Authorization")
+        XCTAssertEqual(try statusCode(for: hugeRange), 400)
+    }
 }
