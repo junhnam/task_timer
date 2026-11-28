@@ -11,10 +11,11 @@
 - [x] `TaskTimer.app` / `task-timer` リリースビルドと実機スモークテスト検証
 - [x] `README.md` 整備・個人情報/機密チェック
 
-## Phase 1.5: ローカル環境接続・公開（ユーザー確認後）
+## Phase 1.5: ローカル環境接続・公開
 
-- [ ] この Mac の Antigravity CLI に `task-timer` フック＆MCP を接続して実機検証
-- [ ] GitHub 公開リポジトリ `junhnam/task_timer` 作成・push
+- [x] この Mac へ `TaskTimer.app` / `task-timer` CLI 配置・実機起動確認
+- [x] Antigravity CLI に `task-timer` フック＆MCP を接続・`ai-hub doctor` 問題 0 確認
+- [x] GitHub 公開リポジトリ `junhnam/task_timer` 作成・push
 
 ## Phase 2: 将来拡張
 
