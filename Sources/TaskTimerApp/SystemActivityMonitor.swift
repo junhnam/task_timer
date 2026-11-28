@@ -6,6 +6,7 @@ import IOKit
 @MainActor
 final class SystemActivityMonitor {
     private var tickTimer: Timer?
+    private var activityToken: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
     private var screenSleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
@@ -14,7 +15,7 @@ final class SystemActivityMonitor {
     private var screenUnlockObserver: NSObjectProtocol?
 
     func start(
-        onTick: @escaping @MainActor (TimeInterval) -> Void,
+        onTick: @escaping @MainActor (TimeInterval, String?, String?) -> Void,
         onSleep: @escaping @MainActor () -> Void,
         onWake: @escaping @MainActor () -> Void,
         onScreenLock: @escaping @MainActor () -> Void,
@@ -22,6 +23,12 @@ final class SystemActivityMonitor {
         onAppActivated: @escaping @MainActor (String?, String?) -> Void
     ) {
         stop()
+
+        // Prevent macOS App Nap from throttling the 1-second idle-detection timer while allowing system sleep.
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "TaskTimer accurate idle timeout monitoring"
+        )
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         sleepObserver = wsCenter.addObserver(
@@ -81,7 +88,8 @@ final class SystemActivityMonitor {
         let timer = Timer(timeInterval: 1.0, repeats: true) { _ in
             let idle = Self.currentOSIdleSeconds()
             Task { @MainActor in
-                onTick(idle)
+                let front = NSWorkspace.shared.frontmostApplication
+                onTick(idle, front?.localizedName, front?.bundleIdentifier)
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -91,6 +99,10 @@ final class SystemActivityMonitor {
     func stop() {
         tickTimer?.invalidate()
         tickTimer = nil
+        if let activityToken {
+            ProcessInfo.processInfo.endActivity(activityToken)
+            self.activityToken = nil
+        }
         let wsCenter = NSWorkspace.shared.notificationCenter
         if let sleepObserver { wsCenter.removeObserver(sleepObserver) }
         if let screenSleepObserver { wsCenter.removeObserver(screenSleepObserver) }

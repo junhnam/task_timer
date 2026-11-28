@@ -24,4 +24,6 @@
 - [x] 自動再開/停止エンジン拡張（操作復帰自動再開・有効ウィンドウ・関連アプリ自動再開・DB 会話復元）
 - [x] HTTP API & CLI 拡張（`/api/v1/logs`, `/api/v1/sessions`, `/api/v1/settings`, `task-timer logs`）
 - [x] SwiftUI UI 拡張（ダッシュボードタブ化：プロジェクト / 日時別ログ / 自動制御設定、棒グラフ、セッション編集/手動追加、自動再開通知）
-- [x] 自動テスト拡充（17/17 passed）・リリースビルド＆実機アプリ更新検証
+- [x] 自動テスト拡充（19/19 passed）・リリースビルド＆実機アプリ更新検証
+- [x] 自動停止トリガーの厳密化（AI 単独稼働時の別アプリ操作切り離し・App Nap 防止・残り時間表示）
+- [x] 日時ログのタスク内容箇条書きサマリ（`summary_items`・Git/PR 自動抽出・MCP `add_session_summary`・CLI `summarize`・UI 表示/編集）

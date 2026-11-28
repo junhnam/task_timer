@@ -12,9 +12,10 @@ Built with Swift & SwiftUI with zero external package dependencies.
   - Automatically triggers and matches projects from workspace directories, git roots, or prompt keywords.
   - Starts a pending session when context is ambiguous, then seamlessly reassigns initial elapsed seconds once the AI resolves an existing or new project via the built-in stdio MCP server (`task-timer mcp`).
   - Keeps counting while the AI is actively thinking or running tools, even when you are not touching the keyboard/mouse.
-- **Date-Based Log Management**:
+- **Date-Based Log Management & Bullet-Point Task Summaries**:
   - View **Daily / Weekly (7-day) / Monthly** stacked bar charts and project breakdowns with accurate midnight-crossing session splits.
-  - Inspect individual sessions (start/end time, trigger source, stop reason, notes) and manually add, edit, or delete session logs.
+  - Automatically capture bullet-point task summaries from AI prompts, `git commit -m`, `gh pr create --title`, and `gh repo create`, or append/edit bullets via UI, CLI (`task-timer summarize`), or MCP (`add_session_summary`).
+  - Inspect individual sessions (start/end time, trigger source, stop reason, bullet summaries) and manually add, edit, or delete session logs.
 - **Smart Auto-Stop & Comfort Auto-Resume**:
   - Automatically stops after configurable inactivity (default **5 minutes**) and **subtracts the idle period** so recorded time reflects actual work.
   - Stops immediately on macOS sleep (`willSleepNotification` / `screensDidSleepNotification`) and screen lock (`com.apple.screenIsLocked`).
@@ -66,6 +67,7 @@ task-timer projects
 task-timer logs --today
 task-timer logs --days 7
 task-timer logs --date 2026-11-28
+task-timer summarize "MyProject" "PR: Add log summaries" "Refined idle auto-stop"
 task-timer start "MyProject"
 task-timer start "FocusTask" --exclusive
 task-timer stop "MyProject"

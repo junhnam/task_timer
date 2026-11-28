@@ -223,9 +223,23 @@ public final class LocalHTTPServer: @unchecked Sendable {
                     projectId: req.projectId,
                     startedAt: req.startedAt,
                     endedAt: req.endedAt,
-                    note: req.note
+                    note: req.note,
+                    summaryItems: req.summaryItems ?? []
                 )
                 return jsonResponse(201, created)
+
+            case ("POST", "/api/v1/sessions/summary"):
+                let req = try decodeBody(AppendSummaryRequest.self, from: request.body)
+                let updated = try engine.appendSummaryItems(
+                    projectId: req.projectId,
+                    projectName: req.projectName,
+                    conversationId: req.conversationId,
+                    items: req.items
+                )
+                if let updated {
+                    return jsonResponse(200, updated)
+                }
+                return jsonResponse(404, APIErrorResponse(error: "No matching active or recent session found"))
 
             case ("POST", "/api/v1/timer/start"):
                 let req = try decodeBody(StartTimerRequest.self, from: request.body)
@@ -303,7 +317,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
                     workspacePaths: req.workspacePaths ?? [],
                     prompt: req.prompt,
                     toolPath: req.toolPath,
-                    markTurnActive: req.markTurnActive ?? true
+                    markTurnActive: req.markTurnActive ?? true,
+                    summaryItems: req.summaryItems ?? []
                 )
                 return jsonResponse(200, outcome)
 
@@ -316,7 +331,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
                     keywords: req.keywords ?? [],
                     createIfMissing: req.createIfMissing ?? true,
                     exclusive: req.exclusive ?? false,
-                    note: req.note
+                    note: req.note,
+                    summaryItems: req.summaryItems ?? []
                 )
                 let status = try engine.statusSnapshot()
                 return jsonResponse(200, StartTimerResponse(project: res.project, session: res.session, created: res.created, status: status))
@@ -360,7 +376,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
                             projectId: req.projectId,
                             startedAt: req.startedAt,
                             endedAt: req.endedAt,
-                            note: req.note
+                            note: req.note,
+                            summaryItems: req.summaryItems
                         )
                         return jsonResponse(200, updated)
                     } else if request.method == "DELETE" {

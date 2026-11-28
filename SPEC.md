@@ -64,10 +64,17 @@
 ### 4.1 日時別ログ管理
 - 期間切替: 日別 / 週別（7日間）/ 月別、およびプロジェクト絞り込み。
 - 日付またぎセッション（例: 23:50〜翌 00:20）は、ローカルタイムゾーンの 00:00 境界で正確に日割り分割して集計する。
-- セッション明細の閲覧・手動追加・編集（プロジェクト変更・開始/終了時刻変更・メモ編集）・削除をサポートし、累計時間へ即座に反映する。
-- API (`GET /api/v1/logs`, `POST/PATCH/DELETE /api/v1/sessions`) および CLI (`task-timer logs`) を提供する。
+- **タスク内容の箇条書きサマリ (`summary_items`)**:
+  - 各セッションに箇条書き配列を保持し、日別/期間サマリおよびセッション明細に表示する。
+  - AI 指示文の要約に加え、ツール実行時の `git commit -m` / `gh pr create --title` / `gh repo create` から自動抽出して重複なく蓄積する。
+  - CLI (`task-timer summarize`)・MCP (`add_session_summary`)・ログ編集シートからも追記・修正可能。
+- セッション明細の閲覧・手動追加・編集（プロジェクト変更・開始/終了時刻変更・箇条書きサマリ編集）・削除をサポートし、累計時間へ即座に反映する。
+- API (`GET /api/v1/logs`, `POST/PATCH/DELETE /api/v1/sessions`, `POST /api/v1/sessions/summary`) および CLI (`task-timer logs`, `task-timer summarize`) を提供する。
 
 ### 4.2 快適な自動再開・自動停止
+- **厳密な AI セッション自動停止**: AI 起動セッション (`ai_hook` / `ai_mcp`) は当該プロジェクトの AI 活動または関連アプリ前面操作のみで継続とし、別アプリ操作で延長せず無音 5分で最終 AI 活動時刻に確定停止する（別作業中の即再起動ループも抑止）。
+- **App Nap 防止**: `ProcessInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep])` によりバックグラウンド常駐中の 1秒監視タイマー遅延を防ぎつつ、システムスリープは許可する。
+- **自動停止カウントダウン表示**: メニューバーポップオーバーで待機中の残り自動停止時間を表示する。
 - **画面ロック停止**: `com.apple.screenIsLocked` 検知時に全稼働セッションを即停止（`stopReason = .screenLock`）。
 - **操作復帰時の自動再開モード (`autoResumeOnReturn`)**:
   - 有効かつ直前の自動停止から設定ウィンドウ（既定 60分）以内に PC 操作へ復帰した場合、対象プロジェクトを自動再開し「自動再開しました（取り消し可）」通知を表示する。

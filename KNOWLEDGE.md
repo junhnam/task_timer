@@ -14,3 +14,4 @@
 - `UNUserNotificationCenter.current()` は `.app` バンドル（有効な `CFBundleIdentifier` を持つ `Info.plist` 付き）として起動された場合に有効になる。CLI や `swift run` で直接実行した場合にクラッシュしないよう、バンドル識別子を確認してから通知センターを初期化するガードを入れる必要がある。
 - Antigravity CLI（agy）のフックは `SessionStart` / `PreInvocation` / `PostInvocation` / `PreToolUse` / `PostToolUse` / `Stop` で共通フィールド `conversationId`, `cwd`, `workspacePaths`, `lastUserInput`, `hookEventName` を stdin JSON で渡す。フックは異常終了すると fail-closed になるイベントがあるため、必ず `exit 0` で終了させる。
 - Apple Silicon (arm64) macOS では、既に一度実行したバイナリ（例: `/usr/local/bin/task-timer`）を `cp` で同一 inode に上書きするとカーネルの署名キャッシュ不整合で `SIGKILL (137)` になる。更新時は `install -m 755`（新しい inode で置換）と `codesign --force --sign -` を使うこと。
+- メニューバー常駐（`LSUIElement = true`）のバックグラウンド監視 `Timer` は macOS の App Nap で発火が間引かれる恐れがあるため、`ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: ...)` を保持する（システムスリープは妨げない）。

@@ -6,18 +6,18 @@ struct SessionEditorSheet: View {
 
     let projects: [Project]
     let existingEntry: SessionLogEntry?
-    let onSave: (UUID, Date, Date, String?) -> Void
+    let onSave: (UUID, Date, Date, [String]) -> Void
 
     @State private var selectedProjectId: UUID
     @State private var startedAt: Date
     @State private var endedAt: Date
-    @State private var note: String
+    @State private var summaryText: String
 
     init(
         projects: [Project],
         existingEntry: SessionLogEntry? = nil,
         defaultDate: Date = Date(),
-        onSave: @escaping (UUID, Date, Date, String?) -> Void
+        onSave: @escaping (UUID, Date, Date, [String]) -> Void
     ) {
         self.projects = projects
         self.existingEntry = existingEntry
@@ -29,13 +29,13 @@ struct SessionEditorSheet: View {
         if let existing = existingEntry?.session {
             _startedAt = State(initialValue: existing.startedAt)
             _endedAt = State(initialValue: existing.endedAt ?? Date())
-            _note = State(initialValue: existing.note ?? "")
+            _summaryText = State(initialValue: existing.effectiveSummaryItems.joined(separator: "\n"))
         } else {
             let end = defaultDate
             let start = end.addingTimeInterval(-1800)
             _startedAt = State(initialValue: start)
             _endedAt = State(initialValue: end)
-            _note = State(initialValue: "")
+            _summaryText = State(initialValue: "")
         }
     }
 
@@ -69,7 +69,7 @@ struct SessionEditorSheet: View {
                 }
 
                 if isRunningSession {
-                    Text("計測中のセッションはプロジェクトとメモのみ変更できます。")
+                    Text("計測中のセッションはプロジェクトとタスクサマリのみ変更できます。")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
@@ -98,11 +98,16 @@ struct SessionEditorSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("メモ（任意）")
+                    Text("タスク内容サマリ（箇条書き・1行1項目 / PRタイトルややったこと）")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
-                    TextField("作業内容のメモ", text: $note)
-                        .textFieldStyle(.roundedBorder)
+                    TextEditor(text: $summaryText)
+                        .font(.subheadline)
+                        .frame(height: 96)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                        )
                 }
             }
 
@@ -114,7 +119,11 @@ struct SessionEditorSheet: View {
                 .keyboardShortcut(.cancelAction)
 
                 Button(existingEntry == nil ? "追加" : "保存") {
-                    onSave(selectedProjectId, startedAt, endedAt, note)
+                    let items = summaryText
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    onSave(selectedProjectId, startedAt, endedAt, items)
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -123,6 +132,6 @@ struct SessionEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 400)
+        .frame(width: 440)
     }
 }

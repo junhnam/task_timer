@@ -114,6 +114,11 @@ struct LogsView: View {
                 dailyBarChartSection(currentReport)
             }
 
+            // Bullet-point Task Summary for the selected period/day
+            if !currentReport.taskSummaries.isEmpty {
+                taskSummarySection(currentReport.taskSummaries)
+            }
+
             // Session detail list
             HStack {
                 Text("作業セッション明細 (\(currentReport.sessions.count) 件)")
@@ -152,21 +157,22 @@ struct LogsView: View {
             SessionEditorSheet(
                 projects: viewModel.snapshot.projects.map(\.project),
                 defaultDate: mode == .day ? anchorDate : Date()
-            ) { projectId, start, end, note in
-                viewModel.addManualSession(projectId: projectId, startedAt: start, endedAt: end, note: note)
+            ) { projectId, start, end, items in
+                viewModel.addManualSession(projectId: projectId, startedAt: start, endedAt: end, note: nil, summaryItems: items)
             }
         }
         .sheet(item: $editingEntry) { entry in
             SessionEditorSheet(
                 projects: viewModel.snapshot.projects.map(\.project),
                 existingEntry: entry
-            ) { projectId, start, end, note in
+            ) { projectId, start, end, items in
                 viewModel.updateSession(
                     sessionId: entry.id,
                     projectId: projectId,
                     startedAt: entry.isRunning ? nil : start,
                     endedAt: entry.isRunning ? nil : end,
-                    note: note
+                    note: nil,
+                    summaryItems: items
                 )
             }
         }
@@ -335,74 +341,113 @@ struct LogsView: View {
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func sessionRow(_ entry: SessionLogEntry) -> some View {
-        HStack(spacing: 10) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Color(hex: entry.colorHex))
-                .frame(width: 4, height: 32)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(entry.projectName)
-                        .font(.subheadline.weight(.semibold))
-                    Text(triggerBadgeLabel(entry.session.triggerSource))
-                        .font(.system(size: 10, weight: .medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    if let reason = entry.session.stopReason {
-                        Text(stopReasonLabel(reason))
-                            .font(.system(size: 10))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.15), in: Capsule())
-                            .foregroundStyle(.secondary)
-                    } else if entry.isRunning {
-                        Text("計測中")
-                            .font(.system(size: 10, weight: .bold))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.green.opacity(0.2), in: Capsule())
-                            .foregroundStyle(.green)
+    private func taskSummarySection(_ groups: [ProjectTaskSummaryGroup]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(mode == .day ? "この日のタスク内容サマリ" : "期間のタスク内容サマリ")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(groups) { group in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color(hex: group.colorHex))
+                                    .frame(width: 7, height: 7)
+                                Text(group.projectName)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            ForEach(group.items, id: \.self) { bullet in
+                                Text("・\(bullet)")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .padding(.leading, 12)
+                            }
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 90)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+    }
 
-                HStack(spacing: 8) {
+    private func sessionRow(_ entry: SessionLogEntry) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color(hex: entry.colorHex))
+                    .frame(width: 4, height: 32)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(entry.projectName)
+                            .font(.subheadline.weight(.semibold))
+                        Text(triggerBadgeLabel(entry.session.triggerSource))
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        if let reason = entry.session.stopReason {
+                            Text(stopReasonLabel(reason))
+                                .font(.system(size: 10))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.15), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        } else if entry.isRunning {
+                            Text("計測中")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.green.opacity(0.2), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
+                    }
+
                     Text(timeRangeLabel(entry.session))
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    if let note = entry.session.note, !note.isEmpty {
-                        Text(note)
-                            .font(.caption2)
+                }
+
+                Spacer()
+
+                Text(entry.formattedDuration)
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .monospacedDigit()
+
+                Button {
+                    editingEntry = entry
+                } label: {
+                    Image(systemName: "pencil")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("編集・タスクサマリ追記")
+
+                Button(role: .destructive) {
+                    deletingEntry = entry
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("削除")
+            }
+
+            if !entry.summaryItems.isEmpty {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(entry.summaryItems, id: \.self) { bullet in
+                        Text("・\(bullet)")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
                 }
+                .padding(.leading, 14)
             }
-
-            Spacer()
-
-            Text(entry.formattedDuration)
-                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                .monospacedDigit()
-
-            Button {
-                editingEntry = entry
-            } label: {
-                Image(systemName: "pencil")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .help("編集")
-
-            Button(role: .destructive) {
-                deletingEntry = entry
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .help("削除")
         }
     }
 

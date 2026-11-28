@@ -117,9 +117,37 @@ final class MCPStdioServer {
                         "note": [
                             "type": "string",
                             "description": "Optional short summary of the task being performed."
+                        ],
+                        "summary_items": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "Optional bullet-point task summary items (e.g. PR title, completed milestone) to record on this session."
                         ]
                     ],
                     "required": ["project_name"]
+                ]
+            ],
+            [
+                "name": "add_session_summary",
+                "description": "Append concise bullet-point task summary items (such as PR titles, commit highlights, or key deliverables) to the active or most recent session of a project.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "project_name": [
+                            "type": "string",
+                            "description": "Target project name."
+                        ],
+                        "conversation_id": [
+                            "type": "string",
+                            "description": "Optional AI conversation ID."
+                        ],
+                        "items": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "Bullet-point summary strings to append."
+                        ]
+                    ],
+                    "required": ["items"]
                 ]
             ],
             [
@@ -177,12 +205,26 @@ final class MCPStdioServer {
                     keywords: args["keywords"] as? [String],
                     createIfMissing: args["create_if_missing"] as? Bool ?? true,
                     exclusive: args["exclusive"] as? Bool ?? false,
-                    note: args["note"] as? String
+                    note: args["note"] as? String,
+                    summaryItems: args["summary_items"] as? [String]
                 )
                 let res = try client.request(method: "POST", path: "/api/v1/ai/resolve", body: req, responseType: StartTimerResponse.self)
                 let createdMsg = res.created ? " (created new project)" : " (existing project)"
                 let summary = "Timer started for '\(res.project.name)'\(createdMsg). Active projects: \(res.status.activeSessions.count). Grand total: \(res.status.formattedGrandTotal)."
                 sendToolText(id: id, text: summary, isError: false)
+
+            case "add_session_summary":
+                guard let items = args["items"] as? [String], !items.isEmpty else {
+                    sendToolText(id: id, text: "Error: items array is required.", isError: true)
+                    return
+                }
+                let req = AppendSummaryRequest(
+                    projectName: args["project_name"] as? String,
+                    conversationId: args["conversation_id"] as? String,
+                    items: items
+                )
+                let updated = try client.request(method: "POST", path: "/api/v1/sessions/summary", body: req, responseType: TimeSession.self)
+                sendToolText(id: id, text: "Added summary items. Current bullets: " + updated.effectiveSummaryItems.joined(separator: " / "), isError: false)
 
             case "stop_project_timer":
                 let req = StopTimerRequest(

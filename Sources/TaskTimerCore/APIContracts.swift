@@ -52,12 +52,14 @@ public struct CreateSessionRequest: Codable, Sendable {
     public let startedAt: Date
     public let endedAt: Date
     public let note: String?
+    public let summaryItems: [String]?
 
-    public init(projectId: UUID, startedAt: Date, endedAt: Date, note: String? = nil) {
+    public init(projectId: UUID, startedAt: Date, endedAt: Date, note: String? = nil, summaryItems: [String]? = nil) {
         self.projectId = projectId
         self.startedAt = startedAt
         self.endedAt = endedAt
         self.note = note
+        self.summaryItems = summaryItems
     }
 }
 
@@ -66,12 +68,34 @@ public struct UpdateSessionRequest: Codable, Sendable {
     public let startedAt: Date?
     public let endedAt: Date?
     public let note: String?
+    public let summaryItems: [String]?
 
-    public init(projectId: UUID? = nil, startedAt: Date? = nil, endedAt: Date? = nil, note: String? = nil) {
+    public init(
+        projectId: UUID? = nil,
+        startedAt: Date? = nil,
+        endedAt: Date? = nil,
+        note: String? = nil,
+        summaryItems: [String]? = nil
+    ) {
         self.projectId = projectId
         self.startedAt = startedAt
         self.endedAt = endedAt
         self.note = note
+        self.summaryItems = summaryItems
+    }
+}
+
+public struct AppendSummaryRequest: Codable, Sendable {
+    public let projectName: String?
+    public let projectId: UUID?
+    public let conversationId: String?
+    public let items: [String]
+
+    public init(projectName: String? = nil, projectId: UUID? = nil, conversationId: String? = nil, items: [String]) {
+        self.projectName = projectName
+        self.projectId = projectId
+        self.conversationId = conversationId
+        self.items = items
     }
 }
 
@@ -139,6 +163,7 @@ public struct AIActivityRequest: Codable, Sendable {
     public let prompt: String?
     public let toolPath: String?
     public let markTurnActive: Bool?
+    public let summaryItems: [String]?
 
     public init(
         conversationId: String,
@@ -146,7 +171,8 @@ public struct AIActivityRequest: Codable, Sendable {
         workspacePaths: [String]? = nil,
         prompt: String? = nil,
         toolPath: String? = nil,
-        markTurnActive: Bool? = true
+        markTurnActive: Bool? = true,
+        summaryItems: [String]? = nil
     ) {
         self.conversationId = conversationId
         self.cwd = cwd
@@ -154,6 +180,7 @@ public struct AIActivityRequest: Codable, Sendable {
         self.prompt = prompt
         self.toolPath = toolPath
         self.markTurnActive = markTurnActive
+        self.summaryItems = summaryItems
     }
 }
 
@@ -165,6 +192,7 @@ public struct AIResolveRequest: Codable, Sendable {
     public let createIfMissing: Bool?
     public let exclusive: Bool?
     public let note: String?
+    public let summaryItems: [String]?
 
     public init(
         conversationId: String? = nil,
@@ -173,7 +201,8 @@ public struct AIResolveRequest: Codable, Sendable {
         keywords: [String]? = nil,
         createIfMissing: Bool? = true,
         exclusive: Bool? = false,
-        note: String? = nil
+        note: String? = nil,
+        summaryItems: [String]? = nil
     ) {
         self.conversationId = conversationId
         self.projectName = projectName
@@ -182,6 +211,7 @@ public struct AIResolveRequest: Codable, Sendable {
         self.createIfMissing = createIfMissing
         self.exclusive = exclusive
         self.note = note
+        self.summaryItems = summaryItems
     }
 }
 

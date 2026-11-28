@@ -89,9 +89,14 @@ public final class SQLiteStore: @unchecked Sendable {
                     trigger_source TEXT NOT NULL,
                     stop_reason TEXT NULL,
                     ai_conversation_id TEXT NULL,
-                    note TEXT NULL
+                    note TEXT NULL,
+                    summary_items TEXT NOT NULL DEFAULT '[]'
                 );
                 """)
+
+            if !(try tableHasColumn(table: "time_sessions", column: "summary_items")) {
+                try exec("ALTER TABLE time_sessions ADD COLUMN summary_items TEXT NOT NULL DEFAULT '[]';")
+            }
 
             try exec("CREATE INDEX IF NOT EXISTS idx_sessions_project ON time_sessions (project_id);")
             try exec("CREATE INDEX IF NOT EXISTS idx_sessions_open ON time_sessions (ended_at);")
@@ -352,8 +357,8 @@ public final class SQLiteStore: @unchecked Sendable {
             let stmt = try prepare("""
                 INSERT INTO time_sessions (
                     id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
-                    duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    duration_seconds, trigger_source, stop_reason, ai_conversation_id, note, summary_items
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """)
             defer { sqlite3_finalize(stmt) }
 
@@ -388,6 +393,7 @@ public final class SQLiteStore: @unchecked Sendable {
             } else {
                 sqlite3_bind_null(stmt, 11)
             }
+            sqlite3_bind_text(stmt, 12, encodeStringArray(session.summaryItems), -1, sqliteTransient)
 
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw TaskTimerError.databaseError(lastErrorMessage())
@@ -399,7 +405,7 @@ public final class SQLiteStore: @unchecked Sendable {
         try withLock {
             let stmt = try prepare("""
                 SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
-                       duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                       duration_seconds, trigger_source, stop_reason, ai_conversation_id, note, summary_items
                 FROM time_sessions WHERE id = ? LIMIT 1;
                 """)
             defer { sqlite3_finalize(stmt) }
@@ -416,7 +422,7 @@ public final class SQLiteStore: @unchecked Sendable {
             let stmt = try prepare("""
                 UPDATE time_sessions
                 SET project_id = ?, is_pending = ?, started_at = ?, ended_at = ?,
-                    last_heartbeat_at = ?, duration_seconds = ?, stop_reason = ?, note = ?
+                    last_heartbeat_at = ?, duration_seconds = ?, stop_reason = ?, note = ?, summary_items = ?
                 WHERE id = ?;
                 """)
             defer { sqlite3_finalize(stmt) }
@@ -445,8 +451,21 @@ public final class SQLiteStore: @unchecked Sendable {
             } else {
                 sqlite3_bind_null(stmt, 8)
             }
-            sqlite3_bind_text(stmt, 9, session.id.uuidString, -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 9, encodeStringArray(session.summaryItems), -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 10, session.id.uuidString, -1, sqliteTransient)
 
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw TaskTimerError.databaseError(lastErrorMessage())
+            }
+        }
+    }
+
+    public func updateSessionSummaryItems(sessionId: UUID, items: [String]) throws {
+        try withLock {
+            let stmt = try prepare("UPDATE time_sessions SET summary_items = ? WHERE id = ?;")
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, encodeStringArray(items), -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 2, sessionId.uuidString, -1, sqliteTransient)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw TaskTimerError.databaseError(lastErrorMessage())
             }
@@ -542,7 +561,7 @@ public final class SQLiteStore: @unchecked Sendable {
         try withLock {
             let stmt = try prepare("""
                 SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
-                       duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                       duration_seconds, trigger_source, stop_reason, ai_conversation_id, note, summary_items
                 FROM time_sessions
                 WHERE ended_at IS NULL
                 ORDER BY started_at ASC;
@@ -584,7 +603,7 @@ public final class SQLiteStore: @unchecked Sendable {
             if projectId != nil {
                 sql = """
                     SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
-                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note, summary_items
                     FROM time_sessions
                     WHERE project_id = ?
                     ORDER BY started_at DESC;
@@ -592,7 +611,7 @@ public final class SQLiteStore: @unchecked Sendable {
             } else {
                 sql = """
                     SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
-                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note, summary_items
                     FROM time_sessions
                     ORDER BY started_at DESC;
                     """
@@ -619,7 +638,7 @@ public final class SQLiteStore: @unchecked Sendable {
             if projectId != nil {
                 sql = """
                     SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
-                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note, summary_items
                     FROM time_sessions
                     WHERE project_id = ?
                       AND started_at < ?
@@ -629,7 +648,7 @@ public final class SQLiteStore: @unchecked Sendable {
             } else {
                 sql = """
                     SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
-                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note, summary_items
                     FROM time_sessions
                     WHERE started_at < ?
                       AND (ended_at IS NULL OR ended_at > ?)
@@ -673,6 +692,7 @@ public final class SQLiteStore: @unchecked Sendable {
         let stopReason = columnText(stmt, 8).flatMap(StopReason.init(rawValue:))
         let aiConvId = columnText(stmt, 9)
         let note = columnText(stmt, 10)
+        let summaryItems = decodeStringArray(columnText(stmt, 11) ?? "[]")
 
         return TimeSession(
             id: id,
@@ -685,7 +705,8 @@ public final class SQLiteStore: @unchecked Sendable {
             triggerSource: triggerSource,
             stopReason: stopReason,
             aiConversationId: aiConvId,
-            note: note
+            note: note,
+            summaryItems: summaryItems
         )
     }
 }

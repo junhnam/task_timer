@@ -303,7 +303,8 @@ public final class TimerEngine: @unchecked Sendable {
         projectId: UUID,
         startedAt: Date,
         endedAt: Date,
-        note: String? = nil
+        note: String? = nil,
+        summaryItems: [String] = []
     ) throws -> TimeSession {
         guard endedAt >= startedAt else {
             throw TaskTimerError.invalidInput("終了時刻は開始時刻以降である必要があります。")
@@ -314,6 +315,7 @@ public final class TimerEngine: @unchecked Sendable {
             }
             let duration = max(0, Int(floor(endedAt.timeIntervalSince(startedAt))))
             let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedItems = Self.cleanSummaryItems(summaryItems)
             let session = TimeSession(
                 projectId: projectId,
                 isPending: false,
@@ -324,7 +326,8 @@ public final class TimerEngine: @unchecked Sendable {
                 triggerSource: .manual,
                 stopReason: .manual,
                 aiConversationId: nil,
-                note: (trimmedNote?.isEmpty == false) ? trimmedNote : nil
+                note: (trimmedNote?.isEmpty == false) ? trimmedNote : nil,
+                summaryItems: cleanedItems
             )
             try store.insertSession(session)
             return session
@@ -339,7 +342,8 @@ public final class TimerEngine: @unchecked Sendable {
         projectId: UUID? = nil,
         startedAt: Date? = nil,
         endedAt: Date? = nil,
-        note: String? = nil
+        note: String? = nil,
+        summaryItems: [String]? = nil
     ) throws -> TimeSession {
         let updated: TimeSession = try withLock {
             guard var session = try store.fetchSession(id: sessionId) else {
@@ -378,10 +382,86 @@ public final class TimerEngine: @unchecked Sendable {
                 session.note = trimmed.isEmpty ? nil : trimmed
             }
 
+            if let summaryItems {
+                session.summaryItems = Self.cleanSummaryItems(summaryItems)
+            }
+
             try store.updateSession(session)
+
+            // Sync in-memory runtime if active
+            for (key, var runtime) in activeRuntimes where runtime.session.id == sessionId {
+                runtime.session.note = session.note
+                runtime.session.summaryItems = session.summaryItems
+                activeRuntimes[key] = runtime
+            }
+
             return session
         }
         emit(.stateChanged)
+        return updated
+    }
+
+    /// Appends bullet-point summary items to an active session (or most recent session for the project/conversation).
+    @discardableResult
+    public func appendSummaryItems(
+        projectId: UUID? = nil,
+        projectName: String? = nil,
+        conversationId: String? = nil,
+        items: [String]
+    ) throws -> TimeSession? {
+        let cleaned = Self.cleanSummaryItems(items)
+        guard !cleaned.isEmpty else { return nil }
+
+        let updated: TimeSession? = try withLock {
+            var targetProjectId = projectId
+            if targetProjectId == nil, let name = projectName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                targetProjectId = try store.fetchProject(named: name)?.id
+            }
+            if targetProjectId == nil, let conv = conversationId, !conv.isEmpty {
+                if let mapped = conversationToProject[conv] {
+                    targetProjectId = mapped
+                } else {
+                    targetProjectId = try store.fetchLatestProjectId(forConversationId: conv)
+                }
+            }
+
+            // 1. Prefer an active runtime session
+            if let pid = targetProjectId, var runtime = activeRuntimes[.project(pid)] {
+                let merged = Self.mergeSummaryItems(existing: runtime.session.summaryItems, adding: cleaned)
+                if merged != runtime.session.summaryItems {
+                    runtime.session.summaryItems = merged
+                    activeRuntimes[.project(pid)] = runtime
+                    try store.updateSessionSummaryItems(sessionId: runtime.session.id, items: merged)
+                }
+                return runtime.session
+            }
+            if let conv = conversationId, var pending = activeRuntimes[.pending(conv)] {
+                let merged = Self.mergeSummaryItems(existing: pending.session.summaryItems, adding: cleaned)
+                if merged != pending.session.summaryItems {
+                    pending.session.summaryItems = merged
+                    activeRuntimes[.pending(conv)] = pending
+                    try store.updateSessionSummaryItems(sessionId: pending.session.id, items: merged)
+                }
+                return pending.session
+            }
+
+            // 2. Fall back to the most recent session for that project
+            if let pid = targetProjectId,
+               var latest = try store.fetchSessions(projectId: pid).first {
+                let merged = Self.mergeSummaryItems(existing: latest.summaryItems, adding: cleaned)
+                if merged != latest.summaryItems {
+                    latest.summaryItems = merged
+                    try store.updateSessionSummaryItems(sessionId: latest.id, items: merged)
+                }
+                return latest
+            }
+
+            return nil
+        }
+
+        if updated != nil {
+            emit(.stateChanged)
+        }
         return updated
     }
 
@@ -595,12 +675,28 @@ public final class TimerEngine: @unchecked Sendable {
         workspacePaths: [String] = [],
         prompt: String? = nil,
         toolPath: String? = nil,
-        markTurnActive: Bool = true
+        markTurnActive: Bool = true,
+        summaryItems: [String] = []
     ) throws -> AITriggerOutcome {
         let outcome: AITriggerOutcome = try withLock {
             let now = clock.now
             let allPaths = ([toolPath, cwd].compactMap { $0 }) + workspacePaths
             let projects = try store.fetchProjects(includeArchived: false)
+
+            var autoSummaries = Self.cleanSummaryItems(summaryItems)
+            if let prompt, let extracted = LogAnalytics.extractTaskSummary(fromPrompt: prompt) {
+                autoSummaries = Self.mergeSummaryItems(existing: autoSummaries, adding: [extracted])
+            }
+
+            func attachSummariesLocked(toKey key: SessionKey) throws {
+                guard !autoSummaries.isEmpty, var rt = activeRuntimes[key] else { return }
+                let merged = Self.mergeSummaryItems(existing: rt.session.summaryItems, adding: autoSummaries)
+                if merged != rt.session.summaryItems {
+                    rt.session.summaryItems = merged
+                    activeRuntimes[key] = rt
+                    try store.updateSessionSummaryItems(sessionId: rt.session.id, items: merged)
+                }
+            }
 
             // 1. Check in-memory or persisted DB mapping for this conversationId
             if let mappedId = try resolveKnownConversationProjectLocked(conversationId: conversationId, projects: projects),
@@ -613,6 +709,7 @@ public final class TimerEngine: @unchecked Sendable {
                     exclusive: false,
                     note: nil
                 )
+                try attachSummariesLocked(toKey: .project(project.id))
                 return AITriggerOutcome(
                     matchedProjectId: project.id,
                     matchedProjectName: project.name,
@@ -632,6 +729,7 @@ public final class TimerEngine: @unchecked Sendable {
                     markTurnActive: markTurnActive,
                     note: nil
                 )
+                try attachSummariesLocked(toKey: .project(matched.project.id))
                 return AITriggerOutcome(
                     matchedProjectId: matched.project.id,
                     matchedProjectName: matched.project.name,
@@ -658,6 +756,7 @@ public final class TimerEngine: @unchecked Sendable {
                     markTurnActive: markTurnActive,
                     note: nil
                 )
+                try attachSummariesLocked(toKey: .project(project.id))
                 return AITriggerOutcome(
                     matchedProjectId: project.id,
                     matchedProjectName: project.name,
@@ -676,6 +775,7 @@ public final class TimerEngine: @unchecked Sendable {
                     runtime.activeAIConversations.insert(conversationId)
                 }
                 activeRuntimes[pendingKey] = runtime
+                try attachSummariesLocked(toKey: pendingKey)
             } else {
                 clearResumeOfferLocked()
                 let session = TimeSession(
@@ -688,7 +788,8 @@ public final class TimerEngine: @unchecked Sendable {
                     triggerSource: .aiHook,
                     stopReason: nil,
                     aiConversationId: conversationId,
-                    note: prompt.map { String($0.prefix(120)) }
+                    note: prompt.map { String($0.prefix(120)) },
+                    summaryItems: autoSummaries
                 )
                 try store.insertSession(session)
                 activeRuntimes[pendingKey] = ActiveRuntime(
@@ -720,7 +821,8 @@ public final class TimerEngine: @unchecked Sendable {
         keywords: [String] = [],
         createIfMissing: Bool = true,
         exclusive: Bool = false,
-        note: String? = nil
+        note: String? = nil,
+        summaryItems: [String] = []
     ) throws -> (project: Project, session: TimeSession, created: Bool) {
         let result: (Project, TimeSession, Bool) = try withLock {
             let (project, created) = try findOrCreateProjectLocked(
@@ -756,6 +858,16 @@ public final class TimerEngine: @unchecked Sendable {
                     exclusive: false,
                     note: note
                 )
+            }
+
+            let cleaned = Self.cleanSummaryItems(summaryItems)
+            if !cleaned.isEmpty, var rt = activeRuntimes[.project(project.id)] {
+                let merged = Self.mergeSummaryItems(existing: rt.session.summaryItems, adding: cleaned)
+                if merged != rt.session.summaryItems {
+                    rt.session.summaryItems = merged
+                    activeRuntimes[.project(project.id)] = rt
+                    try store.updateSessionSummaryItems(sessionId: rt.session.id, items: merged)
+                }
             }
 
             return (project, session, created)
@@ -840,19 +952,42 @@ public final class TimerEngine: @unchecked Sendable {
 
     // MARK: - Tick, Idle Auto-Stop, Sleep, Screen Lock & Auto-Resume
 
-    public func evaluateTick(osIdleSeconds: TimeInterval) throws {
+    public func evaluateTick(
+        osIdleSeconds: TimeInterval,
+        frontmostAppName: String? = nil,
+        frontmostBundleId: String? = nil
+    ) throws {
         var eventsToEmit: [TimerEngineEvent] = []
 
         try withLock {
             let now = clock.now
             let currentIdleLimit = idleTimeoutSeconds
-            let concurrentCount = activeRuntimes.count
+            let projects = try store.fetchProjects(includeArchived: false)
+            let projectMap = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
             var newlyAutoStoppedProjects: [(UUID, String)] = []
             var didStateChange = false
 
             for (key, var runtime) in activeRuntimes {
+                let associatedProject = runtime.session.projectId.flatMap { projectMap[$0] }
+                let associatedAppActive = isAssociatedAppFrontmost(
+                    project: associatedProject,
+                    frontmostAppName: frontmostAppName,
+                    frontmostBundleId: frontmostBundleId
+                )
+
+                // Strict task-scoped activity tracking:
+                // - Manual/AutoResume/AppSwitch sessions track general OS input.
+                // - AI-triggered sessions track ONLY that project's AI activity (or its explicitly associated app),
+                //   so browsing unrelated apps does NOT prevent a finished AI task from auto-stopping after 5 minutes.
+                let tracksUserInput = isUserDriven(runtime.session.triggerSource) || associatedAppActive
+
                 if now.timeIntervalSince(runtime.lastPersistedHeartbeatAt) >= checkpointIntervalSeconds {
-                    let effectiveNow = effectiveLastActivity(for: runtime, now: now, osIdleSeconds: osIdleSeconds, concurrentCount: concurrentCount)
+                    let effectiveNow = effectiveLastActivity(
+                        for: runtime,
+                        now: now,
+                        osIdleSeconds: osIdleSeconds,
+                        tracksUserInput: tracksUserInput
+                    )
                     try store.updateSessionHeartbeat(sessionId: runtime.session.id, lastHeartbeatAt: effectiveNow)
                     runtime.session.lastHeartbeatAt = effectiveNow
                     runtime.lastPersistedHeartbeatAt = now
@@ -865,7 +1000,6 @@ public final class TimerEngine: @unchecked Sendable {
                     }
                 }
 
-                let tracksUserInput = isUserDriven(runtime.session.triggerSource) || concurrentCount == 1
                 if tracksUserInput && osIdleSeconds < currentIdleLimit {
                     let estimatedUserActivity = now.addingTimeInterval(-max(0, osIdleSeconds))
                     if estimatedUserActivity > runtime.lastUserActivityAt {
@@ -891,7 +1025,7 @@ public final class TimerEngine: @unchecked Sendable {
                         for: runtime,
                         now: now,
                         osIdleSeconds: osIdleSeconds,
-                        concurrentCount: concurrentCount
+                        tracksUserInput: tracksUserInput
                     )
                     let closed = try stopKeyLocked(key: key, reason: .idleTimeout, at: stopAt)
                     if let pid = closed?.projectId,
@@ -908,7 +1042,10 @@ public final class TimerEngine: @unchecked Sendable {
                     reason: .idleTimeout,
                     stoppedAt: now
                 )
-                if activeRuntimes.isEmpty {
+                // Only arm auto-resume on user return when the user was actually away (OS idle).
+                // If an AI session quietly auto-stopped while the user was actively using another app,
+                // do NOT immediately auto-resume on the next tick (prevents restart loop).
+                if activeRuntimes.isEmpty && osIdleSeconds >= currentIdleLimit {
                     awaitingUserReturnForResumeOffer = true
                 }
             }
@@ -922,7 +1059,6 @@ public final class TimerEngine: @unchecked Sendable {
                 if userReturned {
                     let gap = now.timeIntervalSince(offer.stoppedAt)
                     if settings.autoResumeOnReturn && gap <= TimeInterval(settings.autoResumeMaxGapSeconds) {
-                        // Phase 2: Comfort auto-resume within configured gap window
                         let ids = offer.projectIds
                         clearResumeOfferLocked()
                         var resumedIds: [UUID] = []
@@ -1068,6 +1204,20 @@ public final class TimerEngine: @unchecked Sendable {
             for (_, runtime) in activeRuntimes {
                 let elapsed = max(0, Int(floor(now.timeIntervalSince(runtime.session.startedAt))))
                 let isAIWorking = !runtime.activeAIConversations.isEmpty
+                let remainingIdle: Int?
+                if isAIWorking {
+                    remainingIdle = nil
+                } else if !isUserDriven(runtime.session.triggerSource) {
+                    let lastActivity = runtime.lastAIActivityAt ?? runtime.session.startedAt
+                    let rem = Int(ceil(idleTimeoutSeconds - now.timeIntervalSince(lastActivity)))
+                    remainingIdle = max(0, rem)
+                } else if lastObservedOSIdleSeconds >= 10 {
+                    let rem = Int(ceil(idleTimeoutSeconds - lastObservedOSIdleSeconds))
+                    remainingIdle = max(0, rem)
+                } else {
+                    remainingIdle = nil
+                }
+
                 if let pid = runtime.session.projectId, let project = projectMap[pid] {
                     activeElapsedByProject[pid] = (elapsed, isAIWorking, runtime.session.triggerSource)
                     activeSnapshots.append(
@@ -1081,7 +1231,9 @@ public final class TimerEngine: @unchecked Sendable {
                             elapsedSeconds: elapsed,
                             triggerSource: runtime.session.triggerSource,
                             isAIWorking: isAIWorking,
-                            aiConversationIds: Array(runtime.activeAIConversations).sorted()
+                            aiConversationIds: Array(runtime.activeAIConversations).sorted(),
+                            secondsUntilIdleStop: remainingIdle,
+                            summaryItems: runtime.session.effectiveSummaryItems
                         )
                     )
                 } else {
@@ -1096,7 +1248,9 @@ public final class TimerEngine: @unchecked Sendable {
                             elapsedSeconds: elapsed,
                             triggerSource: runtime.session.triggerSource,
                             isAIWorking: isAIWorking,
-                            aiConversationIds: Array(runtime.activeAIConversations).sorted()
+                            aiConversationIds: Array(runtime.activeAIConversations).sorted(),
+                            secondsUntilIdleStop: remainingIdle,
+                            summaryItems: runtime.session.effectiveSummaryItems
                         )
                     )
                 }
@@ -1381,9 +1535,8 @@ public final class TimerEngine: @unchecked Sendable {
         for runtime: ActiveRuntime,
         now: Date,
         osIdleSeconds: TimeInterval,
-        concurrentCount: Int
+        tracksUserInput: Bool
     ) -> Date {
-        let tracksUserInput = isUserDriven(runtime.session.triggerSource) || concurrentCount == 1
         var candidates: [Date] = [runtime.session.startedAt]
         if let lastAI = runtime.lastAIActivityAt {
             candidates.append(lastAI)
@@ -1396,6 +1549,44 @@ public final class TimerEngine: @unchecked Sendable {
         }
         let latest = candidates.max() ?? runtime.session.startedAt
         return min(now, max(runtime.session.startedAt, latest))
+    }
+
+    private func isAssociatedAppFrontmost(
+        project: Project?,
+        frontmostAppName: String?,
+        frontmostBundleId: String?
+    ) -> Bool {
+        guard let project, !project.associatedApps.isEmpty else { return false }
+        let targets = [frontmostBundleId, frontmostAppName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !targets.isEmpty else { return false }
+        return project.associatedApps.contains { app in
+            targets.contains(app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+    }
+
+    private static func cleanSummaryItems(_ items: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in items {
+            let trimmed = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "^[・\\-\\*•]\\s*", with: "", options: .regularExpression)
+            if !trimmed.isEmpty && !seen.contains(trimmed) {
+                seen.insert(trimmed)
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private static func mergeSummaryItems(existing: [String], adding: [String]) -> [String] {
+        var result = cleanSummaryItems(existing)
+        for item in cleanSummaryItems(adding) where !result.contains(item) {
+            result.append(item)
+        }
+        return result
     }
 
     private func recordResumeOfferLocked(

@@ -103,9 +103,13 @@ final class AppViewModel {
         }
 
         activityMonitor.start(
-            onTick: { [weak self] osIdle in
+            onTick: { [weak self] osIdle, frontName, frontBundle in
                 guard let self else { return }
-                try? self.engine.evaluateTick(osIdleSeconds: osIdle)
+                try? self.engine.evaluateTick(
+                    osIdleSeconds: osIdle,
+                    frontmostAppName: frontName,
+                    frontmostBundleId: frontBundle
+                )
                 if let banner = self.recentAutoResume, Date().timeIntervalSince(banner.resumedAt) > 60 {
                     self.recentAutoResume = nil
                 }
@@ -342,9 +346,15 @@ final class AppViewModel {
         }
     }
 
-    func addManualSession(projectId: UUID, startedAt: Date, endedAt: Date, note: String?) {
+    func addManualSession(projectId: UUID, startedAt: Date, endedAt: Date, note: String?, summaryItems: [String]) {
         do {
-            _ = try engine.addManualSession(projectId: projectId, startedAt: startedAt, endedAt: endedAt, note: note)
+            _ = try engine.addManualSession(
+                projectId: projectId,
+                startedAt: startedAt,
+                endedAt: endedAt,
+                note: note,
+                summaryItems: summaryItems
+            )
             lastErrorMessage = nil
             dataVersion &+= 1
             refresh()
@@ -353,9 +363,23 @@ final class AppViewModel {
         }
     }
 
-    func updateSession(sessionId: UUID, projectId: UUID?, startedAt: Date?, endedAt: Date?, note: String?) {
+    func updateSession(
+        sessionId: UUID,
+        projectId: UUID?,
+        startedAt: Date?,
+        endedAt: Date?,
+        note: String?,
+        summaryItems: [String]?
+    ) {
         do {
-            _ = try engine.updateSession(sessionId: sessionId, projectId: projectId, startedAt: startedAt, endedAt: endedAt, note: note)
+            _ = try engine.updateSession(
+                sessionId: sessionId,
+                projectId: projectId,
+                startedAt: startedAt,
+                endedAt: endedAt,
+                note: note,
+                summaryItems: summaryItems
+            )
             lastErrorMessage = nil
             dataVersion &+= 1
             refresh()

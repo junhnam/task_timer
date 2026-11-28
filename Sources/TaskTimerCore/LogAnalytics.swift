@@ -24,7 +24,74 @@ public enum LogAnalytics {
         return calendar.date(from: comps)
     }
 
-    /// Builds a complete date-range log report, accurately splitting midnight-crossing sessions per calendar day.
+    /// Extracts concise task summary bullet candidates from shell commands (git commit, gh pr create, gh repo create).
+    public static func extractTaskSummary(fromCommand command: String) -> String? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // 1. gh pr create --title "..." / -t "..."
+        if trimmed.contains("gh pr create") {
+            if let title = extractFlagValue(from: trimmed, flags: ["--title", "-t"]) {
+                return "PR: \(title)"
+            }
+        }
+
+        // 2. git commit -m "..." / -am "..."
+        if trimmed.contains("git") && trimmed.contains("commit") {
+            if let msg = extractFlagValue(from: trimmed, flags: ["-m", "-am", "--message"]) {
+                let firstLine = msg.components(separatedBy: .newlines).first ?? msg
+                return "Commit: \(firstLine.prefix(80))"
+            }
+        }
+
+        // 3. gh repo create <name>
+        if let range = trimmed.range(of: "gh repo create ") {
+            let rest = trimmed[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            if let repoName = rest.split(separator: " ").first, !repoName.hasPrefix("-") {
+                return "GitHub repo作成: \(repoName)"
+            }
+        }
+
+        return nil
+    }
+
+    /// Extracts a concise single-line task summary candidate from a user prompt (ignoring trivial short replies).
+    public static func extractTaskSummary(fromPrompt prompt: String) -> String? {
+        let cleaned = prompt
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty && !$0.hasPrefix("/") }) ?? ""
+
+        // Ignore short acknowledgements like "はい", "ok", "pushして"
+        guard cleaned.count >= 10 else { return nil }
+        let limit = 60
+        if cleaned.count > limit {
+            return String(cleaned.prefix(limit)) + "…"
+        }
+        return cleaned
+    }
+
+    private static func extractFlagValue(from text: String, flags: [String]) -> String? {
+        for flag in flags {
+            let patterns = [
+                "\(NSRegularExpression.escapedPattern(for: flag))\\s+\"([^\"]+)\"",
+                "\(NSRegularExpression.escapedPattern(for: flag))\\s+'([^']+)'"
+            ]
+            for pattern in patterns {
+                if let regex = try? NSRegularExpression(pattern: pattern),
+                   let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                   match.numberOfRanges >= 2,
+                   let valueRange = Range(match.range(at: 1), in: text) {
+                    let val = String(text[valueRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !val.isEmpty { return val }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Builds a complete date-range log report, accurately splitting midnight-crossing sessions per calendar day
+    /// and aggregating per-project bullet-point task summaries.
     public static func buildReport(
         from startDate: Date,
         toInclusive endDate: Date,
@@ -39,7 +106,6 @@ public enum LogAnalytics {
 
         let projectMap = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
 
-        // Prepare empty buckets for every day in [rangeStart, lastDayStart]
         var dayStarts: [Date] = []
         var cursor = rangeStart
         while cursor < rangeEndExclusive {
@@ -48,30 +114,43 @@ public enum LogAnalytics {
             cursor = next
         }
 
-        // Keyed by dateKey -> (projectId? -> seconds)
         var dailyProjectSeconds: [String: [UUID?: Int]] = [:]
         var dailySessionIds: [String: Set<UUID>] = [:]
+        var dailySummaryBullets: [String: [UUID?: [String]]] = [:]
         var overallProjectSeconds: [UUID?: Int] = [:]
+        var overallSummaryBullets: [UUID?: [String]] = [:]
         var entries: [SessionLogEntry] = []
+
+        func appendUniqueBullets(_ bullets: [String], into map: inout [UUID?: [String]], projectId: UUID?) {
+            guard !bullets.isEmpty else { return }
+            var current = map[projectId] ?? []
+            for item in bullets {
+                let clean = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !current.contains(clean) {
+                    current.append(clean)
+                }
+            }
+            map[projectId] = current
+        }
 
         for session in sessions {
             let isRunning = (session.endedAt == nil)
             let sessionStart = session.startedAt
-            let sessionEnd: Date
-            if let ended = session.endedAt {
-                // Respect stored duration when endedAt matches normal close
-                sessionEnd = max(sessionStart, ended)
-            } else {
-                sessionEnd = max(sessionStart, now)
-            }
+            let sessionEnd: Date = session.endedAt.map { max(sessionStart, $0) } ?? max(sessionStart, now)
 
             let clippedStart = max(sessionStart, rangeStart)
             let clippedEnd = min(sessionEnd, rangeEndExclusive)
+            let sessionBullets = session.effectiveSummaryItems
+
             guard clippedEnd > clippedStart else {
-                // Include 0-second sessions if they started inside the range
                 if sessionStart >= rangeStart && sessionStart < rangeEndExclusive {
                     let key = dateKey(for: sessionStart, calendar: calendar)
                     dailySessionIds[key, default: []].insert(session.id)
+                    var dayBullets = dailySummaryBullets[key] ?? [:]
+                    appendUniqueBullets(sessionBullets, into: &dayBullets, projectId: session.projectId)
+                    dailySummaryBullets[key] = dayBullets
+                    appendUniqueBullets(sessionBullets, into: &overallSummaryBullets, projectId: session.projectId)
+
                     let proj = session.projectId.flatMap { projectMap[$0] }
                     entries.append(
                         SessionLogEntry(
@@ -86,7 +165,6 @@ public enum LogAnalytics {
                 continue
             }
 
-            // Split [clippedStart, clippedEnd) across local midnight boundaries
             var segStart = clippedStart
             var totalClippedSeconds = 0
             while segStart < clippedEnd {
@@ -101,8 +179,13 @@ public enum LogAnalytics {
                     totalClippedSeconds += segSeconds
                 }
                 dailySessionIds[key, default: []].insert(session.id)
+                var dayBullets = dailySummaryBullets[key] ?? [:]
+                appendUniqueBullets(sessionBullets, into: &dayBullets, projectId: session.projectId)
+                dailySummaryBullets[key] = dayBullets
                 segStart = segEnd
             }
+
+            appendUniqueBullets(sessionBullets, into: &overallSummaryBullets, projectId: session.projectId)
 
             let proj = session.projectId.flatMap { projectMap[$0] }
             entries.append(
@@ -123,6 +206,16 @@ public enum LogAnalytics {
             return ProjectPeriodTotal(projectId: projectId, projectName: "未分類", colorHex: "#6B7280", totalSeconds: seconds)
         }
 
+        func makeSummaryGroups(_ map: [UUID?: [String]], orderMap: [UUID?: Int]) -> [ProjectTaskSummaryGroup] {
+            map.compactMap { pid, items -> ProjectTaskSummaryGroup? in
+                guard !items.isEmpty else { return nil }
+                if let pid, let proj = projectMap[pid] {
+                    return ProjectTaskSummaryGroup(projectId: pid, projectName: proj.name, colorHex: proj.colorHex, items: items)
+                }
+                return ProjectTaskSummaryGroup(projectId: pid, projectName: "未分類", colorHex: "#6B7280", items: items)
+            }.sorted { (orderMap[$0.projectId] ?? 0) > (orderMap[$1.projectId] ?? 0) }
+        }
+
         var dailySummaries: [DailyLogSummary] = []
         var grandPeriodSeconds = 0
         var activeDays = 0
@@ -138,13 +231,15 @@ public enum LogAnalytics {
                 activeDays += 1
             }
             grandPeriodSeconds += dayTotal
+            let daySummaryGroups = makeSummaryGroups(dailySummaryBullets[key] ?? [:], orderMap: byProjMap)
             dailySummaries.append(
                 DailyLogSummary(
                     dateKey: key,
                     date: dayStart,
                     totalSeconds: dayTotal,
                     sessionCount: dailySessionIds[key]?.count ?? 0,
-                    byProject: byProject
+                    byProject: byProject,
+                    taskSummaries: daySummaryGroups
                 )
             )
         }
@@ -153,6 +248,7 @@ public enum LogAnalytics {
             .map { makeProjectTotal(projectId: $0.key, seconds: $0.value) }
             .sorted { $0.totalSeconds > $1.totalSeconds }
 
+        let periodSummaryGroups = makeSummaryGroups(overallSummaryBullets, orderMap: overallProjectSeconds)
         let avgActiveDay = activeDays > 0 ? grandPeriodSeconds / activeDays : 0
 
         return LogsReport(
@@ -163,6 +259,7 @@ public enum LogAnalytics {
             averageActiveDaySeconds: avgActiveDay,
             dailySummaries: dailySummaries,
             projectTotals: projectTotals,
+            taskSummaries: periodSummaryGroups,
             sessions: entries.sorted { $0.session.startedAt > $1.session.startedAt }
         )
     }

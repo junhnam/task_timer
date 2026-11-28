@@ -17,6 +17,8 @@ struct TaskTimerCLIMain {
             runProjects()
         case "logs":
             runLogs(args: Array(args.dropFirst()))
+        case "summarize":
+            runSummarize(args: Array(args.dropFirst()))
         case "start":
             runStart(args: Array(args.dropFirst()))
         case "stop":
@@ -45,6 +47,7 @@ struct TaskTimerCLIMain {
           task-timer status [--json]
           task-timer projects
           task-timer logs [--today | --days <n> | --date YYYY-MM-DD] [--json]
+          task-timer summarize <project-name> <bullet1> [bullet2...]
           task-timer start <project-name> [--exclusive] [--path <dir>] [--keyword <word>]
           task-timer stop [<project-name> | --all]
           task-timer resume
@@ -143,6 +146,15 @@ struct TaskTimerCLIMain {
                 let detail = breakdown.isEmpty ? "-" : breakdown
                 print("  \(day.dateKey)  \(day.formattedTotal)  (\(detail))")
             }
+            if !report.taskSummaries.isEmpty {
+                print("\nTask Summary:")
+                for group in report.taskSummaries {
+                    print("  [\(group.projectName)]")
+                    for item in group.items {
+                        print("    - \(item)")
+                    }
+                }
+            }
             if !report.sessions.isEmpty {
                 let tf = DateFormatter()
                 tf.dateFormat = "MM-dd HH:mm:ss"
@@ -152,7 +164,31 @@ struct TaskTimerCLIMain {
                     let endStr = entry.session.endedAt.map { tf.string(from: $0) } ?? "running"
                     let reason = entry.session.stopReason?.rawValue ?? (entry.isRunning ? "running" : "-")
                     print("  \(startStr) - \(endStr)  \(entry.formattedDuration)  [\(entry.projectName)] (\(entry.session.triggerSource.rawValue)/\(reason))")
+                    for item in entry.summaryItems {
+                        print("      - \(item)")
+                    }
                 }
+            }
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func runSummarize(args: [String]) {
+        guard args.count >= 2 else {
+            fputs("Usage: task-timer summarize <project-name> <bullet1> [bullet2...]\n", stderr)
+            exit(1)
+        }
+        let projectName = args[0]
+        let items = Array(args.dropFirst())
+        let client = LocalAPIClient()
+        do {
+            let req = AppendSummaryRequest(projectName: projectName, items: items)
+            let updated = try client.request(method: "POST", path: "/api/v1/sessions/summary", body: req, responseType: TimeSession.self)
+            print("Updated summary (\(updated.effectiveSummaryItems.count) items):")
+            for item in updated.effectiveSummaryItems {
+                print("  - \(item)")
             }
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
@@ -307,14 +343,21 @@ struct TaskTimerCLIMain {
 
         case "tool-use":
             guard client.isHealthy() else { return }
-            let toolPath = extractPathFromToolCall(payload["toolCall"] as? [String: Any])
+            let toolCall = payload["toolCall"] as? [String: Any]
+            let toolPath = extractPathFromToolCall(toolCall)
+            var extractedSummaries: [String] = []
+            if let cmd = extractCommandFromToolCall(toolCall),
+               let summary = LogAnalytics.extractTaskSummary(fromCommand: cmd) {
+                extractedSummaries.append(summary)
+            }
             let req = AIActivityRequest(
                 conversationId: conversationId,
                 cwd: cwd,
                 workspacePaths: workspacePaths,
                 prompt: nil,
                 toolPath: toolPath,
-                markTurnActive: true
+                markTurnActive: true,
+                summaryItems: extractedSummaries
             )
             _ = try? client.request(method: "POST", path: "/api/v1/ai/activity", body: req, responseType: AITriggerOutcome.self)
 
@@ -331,6 +374,16 @@ struct TaskTimerCLIMain {
     private static func extractPathFromToolCall(_ toolCall: [String: Any]?) -> String? {
         guard let args = toolCall?["args"] as? [String: Any] else { return nil }
         for key in ["Path", "path", "TargetFile", "AbsolutePath", "Cwd", "cwd", "DirectoryPath"] {
+            if let val = args[key] as? String, !val.isEmpty {
+                return val
+            }
+        }
+        return nil
+    }
+
+    private static func extractCommandFromToolCall(_ toolCall: [String: Any]?) -> String? {
+        guard let args = toolCall?["args"] as? [String: Any] else { return nil }
+        for key in ["CommandLine", "command", "Command"] {
             if let val = args[key] as? String, !val.isEmpty {
                 return val
             }

@@ -85,6 +85,7 @@ public struct TimeSession: Identifiable, Codable, Sendable, Equatable {
     public var stopReason: StopReason?
     public var aiConversationId: String?
     public var note: String?
+    public var summaryItems: [String]
 
     public init(
         id: UUID = UUID(),
@@ -97,7 +98,8 @@ public struct TimeSession: Identifiable, Codable, Sendable, Equatable {
         triggerSource: TriggerSource = .manual,
         stopReason: StopReason? = nil,
         aiConversationId: String? = nil,
-        note: String? = nil
+        note: String? = nil,
+        summaryItems: [String] = []
     ) {
         self.id = id
         self.projectId = projectId
@@ -110,6 +112,17 @@ public struct TimeSession: Identifiable, Codable, Sendable, Equatable {
         self.stopReason = stopReason
         self.aiConversationId = aiConversationId
         self.note = note
+        self.summaryItems = summaryItems
+    }
+
+    public var effectiveSummaryItems: [String] {
+        if !summaryItems.isEmpty {
+            return summaryItems
+        }
+        if let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return [note.trimmingCharacters(in: .whitespacesAndNewlines)]
+        }
+        return []
     }
 }
 
@@ -125,6 +138,8 @@ public struct ActiveSessionSnapshot: Identifiable, Codable, Sendable, Equatable 
     public let triggerSource: TriggerSource
     public let isAIWorking: Bool
     public let aiConversationIds: [String]
+    public let secondsUntilIdleStop: Int?
+    public let summaryItems: [String]
 
     public var formattedElapsed: String {
         DurationFormatter.format(elapsedSeconds)
@@ -140,7 +155,9 @@ public struct ActiveSessionSnapshot: Identifiable, Codable, Sendable, Equatable 
         elapsedSeconds: Int,
         triggerSource: TriggerSource,
         isAIWorking: Bool,
-        aiConversationIds: [String]
+        aiConversationIds: [String],
+        secondsUntilIdleStop: Int? = nil,
+        summaryItems: [String] = []
     ) {
         self.sessionId = sessionId
         self.projectId = projectId
@@ -152,6 +169,8 @@ public struct ActiveSessionSnapshot: Identifiable, Codable, Sendable, Equatable 
         self.triggerSource = triggerSource
         self.isAIWorking = isAIWorking
         self.aiConversationIds = aiConversationIds
+        self.secondsUntilIdleStop = secondsUntilIdleStop
+        self.summaryItems = summaryItems
     }
 }
 
@@ -268,7 +287,7 @@ public struct TimerStatusSnapshot: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Phase 2: Date-based Log Analytics Models
+// MARK: - Phase 2: Date-based Log Analytics & Task Summary Models
 
 public struct ProjectPeriodTotal: Identifiable, Codable, Sendable, Equatable {
     public var id: String { projectId?.uuidString ?? "pending" }
@@ -289,13 +308,29 @@ public struct ProjectPeriodTotal: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
+public struct ProjectTaskSummaryGroup: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { projectId?.uuidString ?? projectName }
+    public let projectId: UUID?
+    public let projectName: String
+    public let colorHex: String
+    public let items: [String]
+
+    public init(projectId: UUID?, projectName: String, colorHex: String, items: [String]) {
+        self.projectId = projectId
+        self.projectName = projectName
+        self.colorHex = colorHex
+        self.items = items
+    }
+}
+
 public struct DailyLogSummary: Identifiable, Codable, Sendable, Equatable {
     public var id: String { dateKey }
-    public let dateKey: String // YYYY-MM-DD in local calendar
+    public let dateKey: String
     public let date: Date
     public let totalSeconds: Int
     public let sessionCount: Int
     public let byProject: [ProjectPeriodTotal]
+    public let taskSummaries: [ProjectTaskSummaryGroup]
 
     public var formattedTotal: String {
         DurationFormatter.format(totalSeconds)
@@ -306,13 +341,15 @@ public struct DailyLogSummary: Identifiable, Codable, Sendable, Equatable {
         date: Date,
         totalSeconds: Int,
         sessionCount: Int,
-        byProject: [ProjectPeriodTotal]
+        byProject: [ProjectPeriodTotal],
+        taskSummaries: [ProjectTaskSummaryGroup] = []
     ) {
         self.dateKey = dateKey
         self.date = date
         self.totalSeconds = totalSeconds
         self.sessionCount = sessionCount
         self.byProject = byProject
+        self.taskSummaries = taskSummaries
     }
 }
 
@@ -326,6 +363,10 @@ public struct SessionLogEntry: Identifiable, Codable, Sendable, Equatable {
 
     public var formattedDuration: String {
         DurationFormatter.format(effectiveDurationSeconds)
+    }
+
+    public var summaryItems: [String] {
+        session.effectiveSummaryItems
     }
 
     public init(
@@ -351,6 +392,7 @@ public struct LogsReport: Codable, Sendable, Equatable {
     public let averageActiveDaySeconds: Int
     public let dailySummaries: [DailyLogSummary]
     public let projectTotals: [ProjectPeriodTotal]
+    public let taskSummaries: [ProjectTaskSummaryGroup]
     public let sessions: [SessionLogEntry]
 
     public var formattedTotal: String {
@@ -369,6 +411,7 @@ public struct LogsReport: Codable, Sendable, Equatable {
         averageActiveDaySeconds: Int,
         dailySummaries: [DailyLogSummary],
         projectTotals: [ProjectPeriodTotal],
+        taskSummaries: [ProjectTaskSummaryGroup] = [],
         sessions: [SessionLogEntry]
     ) {
         self.fromDateKey = fromDateKey
@@ -378,6 +421,7 @@ public struct LogsReport: Codable, Sendable, Equatable {
         self.averageActiveDaySeconds = averageActiveDaySeconds
         self.dailySummaries = dailySummaries
         self.projectTotals = projectTotals
+        self.taskSummaries = taskSummaries
         self.sessions = sessions
     }
 }
@@ -394,14 +438,14 @@ public enum DurationFormatter {
 
 public enum ProjectColorPalette {
     public static let colors: [String] = [
-        "#2563EB", // Blue
-        "#059669", // Emerald
-        "#D97706", // Amber
-        "#DC2626", // Red
-        "#7C3AED", // Violet
-        "#0891B2", // Cyan
-        "#DB2777", // Pink
-        "#4F46E5"  // Indigo
+        "#2563EB",
+        "#059669",
+        "#D97706",
+        "#DC2626",
+        "#7C3AED",
+        "#0891B2",
+        "#DB2777",
+        "#4F46E5"
     ]
 
     public static var defaultColorHex: String { colors[0] }

@@ -120,13 +120,18 @@ struct MenuBarPopoverView: View {
                                         .font(.subheadline.weight(.medium))
                                         .lineLimit(1)
                                     if session.isAIWorking {
-                                        Text("AI")
+                                        Text("AI稼働中")
                                             .font(.system(size: 9, weight: .bold))
                                             .padding(.horizontal, 4)
                                             .padding(.vertical, 1)
                                             .background(Color.purple.opacity(0.2), in: Capsule())
                                             .foregroundStyle(.purple)
                                     }
+                                }
+                                if let remaining = session.secondsUntilIdleStop {
+                                    Text("待機中・自動停止まで \(formatCountdown(remaining))")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.orange)
                                 }
                             }
                             Spacer()
@@ -252,6 +257,13 @@ struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 360)
+    }
+
+    private func formatCountdown(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let m = clamped / 60
+        let s = clamped % 60
+        return String(format: "%d:%02d", m, s)
     }
 
     private func offerReasonLabel(_ reason: StopReason) -> String {

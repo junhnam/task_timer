@@ -577,4 +577,91 @@ final class TaskTimerTests: XCTestCase {
         XCTAssertEqual(updatedSettings.idleTimeoutSeconds, 600)
         XCTAssertFalse(updatedSettings.autoResumeOnReturn)
     }
+
+    func testSoloAISessionAutoStopsEvenWhileUserUsesOtherApps() throws {
+        let (engine, _, clock) = try makeEngine(idleTimeout: 300)
+        let proj = try engine.createProject(name: "SoloAI", keywords: ["solo"])
+
+        final class EventCapture: @unchecked Sendable {
+            var autoResumedCount = 0
+        }
+        let capture = EventCapture()
+        engine.setEventHandler { event in
+            if case .autoResumed = event {
+                capture.autoResumedCount += 1
+            }
+        }
+
+        _ = try engine.handleAIActivity(conversationId: "conv-solo", prompt: "solo task implementation", markTurnActive: true)
+        clock.advance(by: 80)
+        engine.handleAITurnEnd(conversationId: "conv-solo")
+
+        // User keeps actively using an unrelated app (Safari, osIdle = 0) for 5 minutes
+        clock.advance(by: 299)
+        try engine.evaluateTick(osIdleSeconds: 0, frontmostAppName: "Safari", frontmostBundleId: "com.apple.Safari")
+        let snapBefore = try engine.statusSnapshot()
+        XCTAssertEqual(snapBefore.activeSessions.count, 1)
+        XCTAssertEqual(snapBefore.activeSessions.first?.secondsUntilIdleStop, 1)
+
+        // At 300s after AI turn end, AI session MUST auto-stop at t=80s even though osIdle == 0
+        clock.advance(by: 1)
+        try engine.evaluateTick(osIdleSeconds: 0, frontmostAppName: "Safari", frontmostBundleId: "com.apple.Safari")
+
+        let snapAfter = try engine.statusSnapshot()
+        XCTAssertEqual(snapAfter.activeSessions.count, 0)
+        XCTAssertEqual(snapAfter.projects.first(where: { $0.id == proj.id })?.totalSeconds, 80)
+
+        // Next tick while still in Safari must NOT immediately auto-resume into an infinite loop
+        clock.advance(by: 1)
+        try engine.evaluateTick(osIdleSeconds: 0, frontmostAppName: "Safari", frontmostBundleId: "com.apple.Safari")
+        XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 0)
+        XCTAssertEqual(capture.autoResumedCount, 0)
+    }
+
+    func testTaskSummaryAutoExtractionFromGitAndPRAndDailyAggregation() throws {
+        XCTAssertEqual(
+            LogAnalytics.extractTaskSummary(fromCommand: "gh pr create --title \"Add date-based log summaries\" --body \"...\""),
+            "PR: Add date-based log summaries"
+        )
+        XCTAssertEqual(
+            LogAnalytics.extractTaskSummary(fromCommand: "git commit -m \"feat: add summary bullets\""),
+            "Commit: feat: add summary bullets"
+        )
+        XCTAssertNil(LogAnalytics.extractTaskSummary(fromPrompt: "pushして"))
+        XCTAssertEqual(
+            LogAnalytics.extractTaskSummary(fromPrompt: "日時ログに対してタスク内容を箇条書きでサマリできるようにして"),
+            "日時ログに対してタスク内容を箇条書きでサマリできるようにして"
+        )
+
+        let (engine, _, clock) = try makeEngine()
+        _ = try engine.createProject(name: "SummaryProj", keywords: ["summary"])
+
+        _ = try engine.handleAIActivity(
+            conversationId: "conv-sum",
+            prompt: "日時ログのサマリ機能をsummaryプロジェクトに実装して",
+            markTurnActive: true
+        )
+        _ = try engine.handleAIActivity(
+            conversationId: "conv-sum",
+            markTurnActive: true,
+            summaryItems: ["Commit: feat: add summary bullets", "PR: Add date-based log summaries"]
+        )
+        _ = try engine.appendSummaryItems(
+            projectName: "SummaryProj",
+            items: ["・PR: Add date-based log summaries", "- 手動追記した完了事項"]
+        )
+
+        clock.advance(by: 60)
+        try engine.stopAll()
+
+        let report = try engine.logsReport(from: clock.now, toInclusive: clock.now)
+        XCTAssertEqual(report.taskSummaries.count, 1)
+        let items = report.taskSummaries[0].items
+        XCTAssertTrue(items.contains("日時ログのサマリ機能をsummaryプロジェクトに実装して"))
+        XCTAssertTrue(items.contains("Commit: feat: add summary bullets"))
+        XCTAssertTrue(items.contains("PR: Add date-based log summaries"))
+        XCTAssertTrue(items.contains("手動追記した完了事項"))
+        // Duplicates must be deduplicated
+        XCTAssertEqual(items.filter { $0 == "PR: Add date-based log summaries" }.count, 1)
+    }
 }
