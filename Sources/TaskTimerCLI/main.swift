@@ -276,7 +276,7 @@ struct TaskTimerCLIMain {
             }
         }
 
-        let conversationId = (payload["conversationId"] as? String)
+        let rawConversationId = (payload["conversationId"] as? String)
             ?? (payload["session_id"] as? String)
             ?? "default-ai-session"
         let cwd = payload["cwd"] as? String
@@ -284,8 +284,14 @@ struct TaskTimerCLIMain {
         let lastUserInput = (payload["lastUserInput"] as? String)
             ?? (payload["prompt"] as? String)
 
-        // Skip subagent SessionStart to avoid duplicate context injection
-        if eventArg == "session-start" && isSubagentConversation(conversationId: conversationId) {
+        // Detect subagent conversations and resolve their parent conversation ID.
+        // Subagents must NEVER create separate projects from files they inspect;
+        // instead, they only heartbeat the parent conversation's project.
+        let parentConvId = parentConversationId(forSubagent: rawConversationId)
+        let isSubagent = (parentConvId != nil)
+        let effectiveConversationId = parentConvId ?? rawConversationId
+
+        if isSubagent && (eventArg == "session-start" || eventArg == "stop") {
             return
         }
 
@@ -296,7 +302,7 @@ struct TaskTimerCLIMain {
             client.ensureAppRunningIfPossible()
             guard client.isHealthy() else { return }
             let req = AISessionStartRequest(
-                conversationId: conversationId,
+                conversationId: effectiveConversationId,
                 cwd: cwd,
                 workspacePaths: workspacePaths,
                 prompt: lastUserInput
@@ -313,9 +319,9 @@ struct TaskTimerCLIMain {
                 let names = outcome.availableProjects.map(\.name)
                 let listStr = names.isEmpty ? "(まだ登録なし)" : names.joined(separator: ", ")
                 let msg = """
-                [TaskTimer 連携] ローカル作業タイマーが有効です（conversationId: \(conversationId)）。
+                [TaskTimer 連携] ローカル作業タイマーが有効です（conversationId: \(effectiveConversationId)）。
                 現在登録されているプロジェクト: \(listStr)
-                ユーザーから具体的な作業指示を受けたら、文脈と意図から既存プロジェクトに積み上げるか新規プロジェクトを立ち上げるかを判断し、task-timer MCP の `start_project_timer`（conversation_id に `\(conversationId)` を指定）で計測対象を確定してください。
+                ユーザーから具体的な作業指示を受けたら、文脈と意図から既存プロジェクトに積み上げるか新規プロジェクトを立ち上げるかを判断し、task-timer MCP の `start_project_timer`（conversation_id に `\(effectiveConversationId)` を指定）で計測対象を確定してください。
                 """
                 let inject: [String: Any] = [
                     "injectSteps": [
@@ -332,10 +338,10 @@ struct TaskTimerCLIMain {
             client.ensureAppRunningIfPossible()
             guard client.isHealthy() else { return }
             let req = AIActivityRequest(
-                conversationId: conversationId,
-                cwd: cwd,
-                workspacePaths: workspacePaths,
-                prompt: lastUserInput,
+                conversationId: effectiveConversationId,
+                cwd: isSubagent ? nil : cwd,
+                workspacePaths: isSubagent ? [] : workspacePaths,
+                prompt: isSubagent ? nil : lastUserInput,
                 toolPath: nil,
                 markTurnActive: true
             )
@@ -344,16 +350,17 @@ struct TaskTimerCLIMain {
         case "tool-use":
             guard client.isHealthy() else { return }
             let toolCall = payload["toolCall"] as? [String: Any]
-            let toolPath = extractPathFromToolCall(toolCall)
+            let toolPath = isSubagent ? nil : extractPathFromToolCall(toolCall)
             var extractedSummaries: [String] = []
-            if let cmd = extractCommandFromToolCall(toolCall),
+            if !isSubagent,
+               let cmd = extractCommandFromToolCall(toolCall),
                let summary = LogAnalytics.extractTaskSummary(fromCommand: cmd) {
                 extractedSummaries.append(summary)
             }
             let req = AIActivityRequest(
-                conversationId: conversationId,
-                cwd: cwd,
-                workspacePaths: workspacePaths,
+                conversationId: effectiveConversationId,
+                cwd: isSubagent ? nil : cwd,
+                workspacePaths: isSubagent ? [] : workspacePaths,
                 prompt: nil,
                 toolPath: toolPath,
                 markTurnActive: true,
@@ -363,7 +370,7 @@ struct TaskTimerCLIMain {
 
         case "stop":
             guard client.isHealthy() else { return }
-            let req = AITurnEndRequest(conversationId: conversationId)
+            let req = AITurnEndRequest(conversationId: effectiveConversationId)
             _ = try? client.request(method: "POST", path: "/api/v1/ai/turn-end", body: req, responseType: SimpleOKResponse.self)
 
         default:
@@ -391,16 +398,16 @@ struct TaskTimerCLIMain {
         return nil
     }
 
-    private static func isSubagentConversation(conversationId: String) -> Bool {
+    private static func parentConversationId(forSubagent conversationId: String) -> String? {
         let brainRoot = (NSHomeDirectory() as NSString).appendingPathComponent(".gemini/antigravity-cli/brain")
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(atPath: brainRoot) else { return false }
+        guard let entries = try? fm.contentsOfDirectory(atPath: brainRoot) else { return nil }
         for entry in entries {
             let candidate = "\(brainRoot)/\(entry)/.system_generated/subagents/\(conversationId).json"
             if fm.fileExists(atPath: candidate) {
-                return true
+                return entry
             }
         }
-        return false
+        return nil
     }
 }
