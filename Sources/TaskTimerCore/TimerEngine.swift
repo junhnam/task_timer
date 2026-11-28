@@ -1,0 +1,1118 @@
+import Foundation
+
+public protocol TimerClock: Sendable {
+    var now: Date { get }
+}
+
+public struct SystemClock: TimerClock {
+    public init() {}
+    public var now: Date { Date() }
+}
+
+public enum TimerEngineEvent: Sendable, Equatable {
+    case stateChanged
+    case resumeReminderTriggered(ResumeOffer)
+}
+
+public struct AITriggerOutcome: Codable, Sendable, Equatable {
+    public let matchedProjectId: UUID?
+    public let matchedProjectName: String?
+    public let started: Bool
+    public let isPending: Bool
+    public let createdProject: Bool
+    public let availableProjects: [Project]
+
+    public init(
+        matchedProjectId: UUID?,
+        matchedProjectName: String?,
+        started: Bool,
+        isPending: Bool,
+        createdProject: Bool,
+        availableProjects: [Project]
+    ) {
+        self.matchedProjectId = matchedProjectId
+        self.matchedProjectName = matchedProjectName
+        self.started = started
+        self.isPending = isPending
+        self.createdProject = createdProject
+        self.availableProjects = availableProjects
+    }
+}
+
+public final class TimerEngine: @unchecked Sendable {
+    private enum SessionKey: Hashable {
+        case project(UUID)
+        case pending(String)
+    }
+
+    private struct ActiveRuntime {
+        var session: TimeSession
+        var activeAIConversations: Set<String>
+        var lastAIActivityAt: Date?
+        var lastUserActivityAt: Date
+        var lastPersistedHeartbeatAt: Date
+    }
+
+    private let store: SQLiteStore
+    private let clock: any TimerClock
+    private let idleTimeoutSeconds: TimeInterval
+    private let aiTurnMaxSilenceSeconds: TimeInterval
+    private let checkpointIntervalSeconds: TimeInterval
+    private let lock = NSRecursiveLock()
+
+    private var activeRuntimes: [SessionKey: ActiveRuntime] = [:]
+    private var conversationToProject: [String: UUID] = [:]
+    private var resumeOffer: ResumeOffer?
+    private var awaitingUserReturnForResumeOffer = false
+    private var lastObservedOSIdleSeconds: TimeInterval = 0
+
+    private var eventHandler: (@Sendable (TimerEngineEvent) -> Void)?
+
+    public init(
+        store: SQLiteStore,
+        clock: any TimerClock = SystemClock(),
+        idleTimeoutSeconds: TimeInterval = TaskTimerConfig.idleTimeoutSeconds,
+        aiTurnMaxSilenceSeconds: TimeInterval = TaskTimerConfig.defaultAITurnMaxSilenceSeconds,
+        checkpointIntervalSeconds: TimeInterval = TaskTimerConfig.checkpointIntervalSeconds
+    ) {
+        self.store = store
+        self.clock = clock
+        self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.aiTurnMaxSilenceSeconds = aiTurnMaxSilenceSeconds
+        self.checkpointIntervalSeconds = checkpointIntervalSeconds
+    }
+
+    public func setEventHandler(_ handler: (@Sendable (TimerEngineEvent) -> Void)?) {
+        lock.lock()
+        eventHandler = handler
+        lock.unlock()
+    }
+
+    private func emit(_ event: TimerEngineEvent) {
+        let handler: (@Sendable (TimerEngineEvent) -> Void)?
+        lock.lock()
+        handler = eventHandler
+        lock.unlock()
+        handler?(event)
+    }
+
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    // MARK: - Startup Recovery
+
+    @discardableResult
+    public func recoverUnclosedSessions() throws -> Int {
+        let count: Int = try withLock {
+            let openSessions = try store.fetchOpenSessions()
+            for session in openSessions {
+                let endAt = max(session.startedAt, session.lastHeartbeatAt)
+                let duration = max(0, Int(floor(endAt.timeIntervalSince(session.startedAt))))
+                try store.closeSession(
+                    sessionId: session.id,
+                    endedAt: endAt,
+                    durationSeconds: duration,
+                    stopReason: .crashRecovery
+                )
+            }
+            return openSessions.count
+        }
+        if count > 0 {
+            emit(.stateChanged)
+        }
+        return count
+    }
+
+    // MARK: - Project CRUD
+
+    public func listProjects(includeArchived: Bool = false) throws -> [Project] {
+        try withLock {
+            try store.fetchProjects(includeArchived: includeArchived)
+        }
+    }
+
+    @discardableResult
+    public func createProject(
+        name: String,
+        colorHex: String? = nil,
+        workspacePaths: [String] = [],
+        keywords: [String] = []
+    ) throws -> Project {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TaskTimerError.invalidInput("Project name must not be empty.")
+        }
+
+        let created: Project = try withLock {
+            let existing = try store.fetchProjects(includeArchived: true)
+            let chosenColor = colorHex ?? ProjectColorPalette.colorHex(forIndex: existing.count)
+            let normalizedPaths = Array(Set(workspacePaths.map(ProjectMatcher.normalizePath).filter { !$0.isEmpty })).sorted()
+            let normalizedKeywords = Array(Set(keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+            let now = clock.now
+            let project = Project(
+                name: trimmed,
+                colorHex: chosenColor,
+                workspacePaths: normalizedPaths,
+                keywords: normalizedKeywords,
+                isArchived: false,
+                createdAt: now,
+                updatedAt: now
+            )
+            try store.insertProject(project)
+            return project
+        }
+        emit(.stateChanged)
+        return created
+    }
+
+    @discardableResult
+    public func updateProject(
+        id: UUID,
+        name: String? = nil,
+        colorHex: String? = nil,
+        workspacePaths: [String]? = nil,
+        keywords: [String]? = nil,
+        isArchived: Bool? = nil
+    ) throws -> Project {
+        let updated: Project = try withLock {
+            guard var project = try store.fetchProject(id: id) else {
+                throw TaskTimerError.projectNotFound(id.uuidString)
+            }
+            if let name {
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw TaskTimerError.invalidInput("Project name must not be empty.")
+                }
+                project.name = trimmed
+            }
+            if let colorHex {
+                project.colorHex = colorHex
+            }
+            if let workspacePaths {
+                project.workspacePaths = Array(Set(workspacePaths.map(ProjectMatcher.normalizePath).filter { !$0.isEmpty })).sorted()
+            }
+            if let keywords {
+                project.keywords = Array(Set(keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+            }
+            if let isArchived {
+                project.isArchived = isArchived
+                if isArchived {
+                    try stopProjectLocked(projectId: id, reason: .manual, at: clock.now)
+                }
+            }
+            project.updatedAt = clock.now
+            try store.updateProject(project)
+            return project
+        }
+        emit(.stateChanged)
+        return updated
+    }
+
+    public func deleteProject(id: UUID) throws {
+        try withLock {
+            try stopProjectLocked(projectId: id, reason: .manual, at: clock.now)
+            conversationToProject = conversationToProject.filter { $0.value != id }
+            if var offer = resumeOffer {
+                let paired = zip(offer.projectIds, offer.projectNames).filter { $0.0 != id }
+                if paired.isEmpty {
+                    resumeOffer = nil
+                    awaitingUserReturnForResumeOffer = false
+                } else {
+                    offer.projectIds = paired.map(\.0)
+                    offer.projectNames = paired.map(\.1)
+                    resumeOffer = offer
+                }
+            }
+            try store.deleteProject(id: id)
+        }
+        emit(.stateChanged)
+    }
+
+    // MARK: - Timer Controls (Concurrent + Exclusive Switch)
+
+    @discardableResult
+    public func startProject(
+        projectId: UUID,
+        source: TriggerSource = .manual,
+        conversationId: String? = nil,
+        exclusive: Bool = false,
+        note: String? = nil
+    ) throws -> TimeSession {
+        let session: TimeSession = try withLock {
+            try startProjectLocked(
+                projectId: projectId,
+                source: source,
+                conversationId: conversationId,
+                markTurnActive: false,
+                exclusive: exclusive,
+                note: note
+            )
+        }
+        emit(.stateChanged)
+        return session
+    }
+
+    @discardableResult
+    public func startProjectByName(
+        name: String,
+        source: TriggerSource = .manual,
+        createIfMissing: Bool = true,
+        workspacePath: String? = nil,
+        keywords: [String] = [],
+        exclusive: Bool = false,
+        note: String? = nil
+    ) throws -> (project: Project, session: TimeSession, created: Bool) {
+        let result: (Project, TimeSession, Bool) = try withLock {
+            let (project, created) = try findOrCreateProjectLocked(
+                name: name,
+                workspacePath: workspacePath,
+                keywords: keywords,
+                createIfMissing: createIfMissing
+            )
+            let session = try startProjectLocked(
+                projectId: project.id,
+                source: source,
+                conversationId: nil,
+                markTurnActive: false,
+                exclusive: exclusive,
+                note: note
+            )
+            return (project, session, created)
+        }
+        emit(.stateChanged)
+        return result
+    }
+
+    @discardableResult
+    public func stopProject(projectId: UUID, reason: StopReason = .manual) throws -> TimeSession? {
+        let stopped: TimeSession? = try withLock {
+            try stopProjectLocked(projectId: projectId, reason: reason, at: clock.now)
+        }
+        if stopped != nil {
+            emit(.stateChanged)
+        }
+        return stopped
+    }
+
+    @discardableResult
+    public func stopAll(reason: StopReason = .manual) throws -> [TimeSession] {
+        let stopped: [TimeSession] = try withLock {
+            try stopAllLocked(reason: reason, at: clock.now)
+        }
+        if !stopped.isEmpty {
+            emit(.stateChanged)
+        }
+        return stopped
+    }
+
+    // MARK: - AI Integration Triggers & Context Resolution
+
+    /// Called on AI session start (e.g. `SessionStart` hook).
+    /// Starts immediately when cwd/workspace matches an existing project or a concrete git repo.
+    /// Does not create noise sessions when launched in a generic parent directory without a prompt.
+    public func handleAISessionStart(
+        conversationId: String,
+        cwd: String?,
+        workspacePaths: [String] = [],
+        prompt: String? = nil
+    ) throws -> AITriggerOutcome {
+        let outcome: AITriggerOutcome = try withLock {
+            let allPaths = ([cwd].compactMap { $0 }) + workspacePaths
+            let projects = try store.fetchProjects(includeArchived: false)
+
+            if let matched = ProjectMatcher.match(projects: projects, paths: allPaths, prompt: prompt) {
+                conversationToProject[conversationId] = matched.project.id
+                _ = try startProjectLocked(
+                    projectId: matched.project.id,
+                    source: .aiHook,
+                    conversationId: conversationId,
+                    markTurnActive: false,
+                    exclusive: false,
+                    note: nil
+                )
+                return AITriggerOutcome(
+                    matchedProjectId: matched.project.id,
+                    matchedProjectName: matched.project.name,
+                    started: true,
+                    isPending: false,
+                    createdProject: false,
+                    availableProjects: try store.fetchProjects(includeArchived: false)
+                )
+            }
+
+            // If launched directly inside an unregistered git repository, create a project automatically.
+            if let cwd, let inferred = ProjectMatcher.inferProjectFromGitRepository(at: cwd) {
+                let (project, created) = try findOrCreateProjectLocked(
+                    name: inferred.name,
+                    workspacePath: inferred.rootPath,
+                    keywords: [],
+                    createIfMissing: true
+                )
+                conversationToProject[conversationId] = project.id
+                _ = try startProjectLocked(
+                    projectId: project.id,
+                    source: .aiHook,
+                    conversationId: conversationId,
+                    markTurnActive: false,
+                    exclusive: false,
+                    note: nil
+                )
+                return AITriggerOutcome(
+                    matchedProjectId: project.id,
+                    matchedProjectName: project.name,
+                    started: true,
+                    isPending: false,
+                    createdProject: created,
+                    availableProjects: try store.fetchProjects(includeArchived: false)
+                )
+            }
+
+            return AITriggerOutcome(
+                matchedProjectId: nil,
+                matchedProjectName: nil,
+                started: false,
+                isPending: false,
+                createdProject: false,
+                availableProjects: projects
+            )
+        }
+        if outcome.started {
+            emit(.stateChanged)
+        }
+        return outcome
+    }
+
+    /// Called on AI prompt submission (`PreInvocation`) and tool execution (`PreToolUse` / `PostToolUse`).
+    /// Keeps the timer alive even when the user is not touching keyboard/mouse.
+    public func handleAIActivity(
+        conversationId: String,
+        cwd: String? = nil,
+        workspacePaths: [String] = [],
+        prompt: String? = nil,
+        toolPath: String? = nil,
+        markTurnActive: Bool = true
+    ) throws -> AITriggerOutcome {
+        let outcome: AITriggerOutcome = try withLock {
+            let now = clock.now
+            let allPaths = ([toolPath, cwd].compactMap { $0 }) + workspacePaths
+            let projects = try store.fetchProjects(includeArchived: false)
+
+            // 1. If this conversation is already mapped to a project, keep it running / restart it.
+            if let mappedId = conversationToProject[conversationId],
+               let project = projects.first(where: { $0.id == mappedId }) {
+                _ = try startProjectLocked(
+                    projectId: project.id,
+                    source: .aiHook,
+                    conversationId: conversationId,
+                    markTurnActive: markTurnActive,
+                    exclusive: false,
+                    note: nil
+                )
+                return AITriggerOutcome(
+                    matchedProjectId: project.id,
+                    matchedProjectName: project.name,
+                    started: true,
+                    isPending: false,
+                    createdProject: false,
+                    availableProjects: projects
+                )
+            }
+
+            // 2. Try matching from toolPath / cwd / workspacePaths / prompt.
+            if let matched = ProjectMatcher.match(projects: projects, paths: allPaths, prompt: prompt) {
+                try promotePendingOrStartLocked(
+                    conversationId: conversationId,
+                    project: matched.project,
+                    source: .aiHook,
+                    markTurnActive: markTurnActive,
+                    note: nil
+                )
+                return AITriggerOutcome(
+                    matchedProjectId: matched.project.id,
+                    matchedProjectName: matched.project.name,
+                    started: true,
+                    isPending: false,
+                    createdProject: false,
+                    availableProjects: projects
+                )
+            }
+
+            // 3. If touching a file inside a concrete git repo, auto-register and promote.
+            if let candidatePath = toolPath ?? cwd,
+               let inferred = ProjectMatcher.inferProjectFromGitRepository(at: candidatePath) {
+                let (project, created) = try findOrCreateProjectLocked(
+                    name: inferred.name,
+                    workspacePath: inferred.rootPath,
+                    keywords: [],
+                    createIfMissing: true
+                )
+                try promotePendingOrStartLocked(
+                    conversationId: conversationId,
+                    project: project,
+                    source: .aiHook,
+                    markTurnActive: markTurnActive,
+                    note: nil
+                )
+                return AITriggerOutcome(
+                    matchedProjectId: project.id,
+                    matchedProjectName: project.name,
+                    started: true,
+                    isPending: false,
+                    createdProject: created,
+                    availableProjects: try store.fetchProjects(includeArchived: false)
+                )
+            }
+
+            // 4. Not yet identified: start or heartbeat a pending session so zero seconds are lost
+            //    while waiting for the AI to resolve the project from context/intent.
+            let pendingKey = SessionKey.pending(conversationId)
+            if var runtime = activeRuntimes[pendingKey] {
+                runtime.lastAIActivityAt = now
+                if markTurnActive {
+                    runtime.activeAIConversations.insert(conversationId)
+                }
+                activeRuntimes[pendingKey] = runtime
+            } else {
+                clearResumeOfferLocked()
+                let session = TimeSession(
+                    projectId: nil,
+                    isPending: true,
+                    startedAt: now,
+                    endedAt: nil,
+                    lastHeartbeatAt: now,
+                    durationSeconds: 0,
+                    triggerSource: .aiHook,
+                    stopReason: nil,
+                    aiConversationId: conversationId,
+                    note: prompt.map { String($0.prefix(120)) }
+                )
+                try store.insertSession(session)
+                activeRuntimes[pendingKey] = ActiveRuntime(
+                    session: session,
+                    activeAIConversations: markTurnActive ? [conversationId] : [],
+                    lastAIActivityAt: now,
+                    lastUserActivityAt: now,
+                    lastPersistedHeartbeatAt: now
+                )
+            }
+
+            return AITriggerOutcome(
+                matchedProjectId: nil,
+                matchedProjectName: nil,
+                started: true,
+                isPending: true,
+                createdProject: false,
+                availableProjects: projects
+            )
+        }
+        emit(.stateChanged)
+        return outcome
+    }
+
+    /// Called by AI (via MCP or CLI) once it determines the target project from user intent/context.
+    /// Reassigns any active pending session for the conversation so initial elapsed time is preserved.
+    public func resolveAIConversation(
+        conversationId: String?,
+        projectName: String,
+        workspacePath: String? = nil,
+        keywords: [String] = [],
+        createIfMissing: Bool = true,
+        exclusive: Bool = false,
+        note: String? = nil
+    ) throws -> (project: Project, session: TimeSession, created: Bool) {
+        let result: (Project, TimeSession, Bool) = try withLock {
+            let (project, created) = try findOrCreateProjectLocked(
+                name: projectName,
+                workspacePath: workspacePath,
+                keywords: keywords,
+                createIfMissing: createIfMissing
+            )
+
+            if exclusive {
+                for key in Array(activeRuntimes.keys) {
+                    if case .project(let pid) = key, pid == project.id { continue }
+                    if let convId = conversationId, case .pending(let pendingConv) = key, pendingConv == convId { continue }
+                    try stopKeyLocked(key: key, reason: .switched, at: clock.now)
+                }
+            }
+
+            let session: TimeSession
+            if let conversationId, !conversationId.isEmpty {
+                session = try promotePendingOrStartLocked(
+                    conversationId: conversationId,
+                    project: project,
+                    source: .aiMcp,
+                    markTurnActive: true,
+                    note: note
+                )
+            } else {
+                session = try startProjectLocked(
+                    projectId: project.id,
+                    source: .aiMcp,
+                    conversationId: nil,
+                    markTurnActive: false,
+                    exclusive: false,
+                    note: note
+                )
+            }
+
+            return (project, session, created)
+        }
+        emit(.stateChanged)
+        return result
+    }
+
+    /// Called on AI `Stop` hook when an AI turn completes.
+    public func handleAITurnEnd(conversationId: String) {
+        let changed: Bool = withLock {
+            let now = clock.now
+            var didChange = false
+            for (key, var runtime) in activeRuntimes {
+                if runtime.activeAIConversations.contains(conversationId) || runtime.session.aiConversationId == conversationId {
+                    runtime.activeAIConversations.remove(conversationId)
+                    runtime.lastAIActivityAt = now
+                    activeRuntimes[key] = runtime
+                    didChange = true
+                }
+            }
+            return didChange
+        }
+        if changed {
+            emit(.stateChanged)
+        }
+    }
+
+    // MARK: - Tick, Idle Auto-Stop, Sleep & Resume Offer
+
+    /// Evaluates idle timeouts, periodic DB checkpoints, and post-auto-stop user return notification.
+    /// Designed to be called once per second.
+    public func evaluateTick(osIdleSeconds: TimeInterval) throws {
+        var eventsToEmit: [TimerEngineEvent] = []
+
+        try withLock {
+            let now = clock.now
+            let concurrentCount = activeRuntimes.count
+            var newlyAutoStoppedProjects: [(UUID, String)] = []
+            var didStateChange = false
+
+            for (key, var runtime) in activeRuntimes {
+                // 1. Periodic crash-recovery checkpoint persistence
+                if now.timeIntervalSince(runtime.lastPersistedHeartbeatAt) >= checkpointIntervalSeconds {
+                    let effectiveNow = effectiveLastActivity(for: runtime, now: now, osIdleSeconds: osIdleSeconds, concurrentCount: concurrentCount)
+                    try store.updateSessionHeartbeat(sessionId: runtime.session.id, lastHeartbeatAt: effectiveNow)
+                    runtime.session.lastHeartbeatAt = effectiveNow
+                    runtime.lastPersistedHeartbeatAt = now
+                }
+
+                // 2. Safety cap for stuck AI turns (e.g. AI process crashed before Stop hook fired)
+                if !runtime.activeAIConversations.isEmpty {
+                    let lastAI = runtime.lastAIActivityAt ?? runtime.session.startedAt
+                    if now.timeIntervalSince(lastAI) >= aiTurnMaxSilenceSeconds {
+                        runtime.activeAIConversations.removeAll()
+                    }
+                }
+
+                // 3. Track user input activity for manual sessions or solo AI sessions
+                let tracksUserInput = runtime.session.triggerSource == .manual || concurrentCount == 1
+                if tracksUserInput && osIdleSeconds < idleTimeoutSeconds {
+                    let estimatedUserActivity = now.addingTimeInterval(-max(0, osIdleSeconds))
+                    if estimatedUserActivity > runtime.lastUserActivityAt {
+                        runtime.lastUserActivityAt = estimatedUserActivity
+                    }
+                }
+
+                activeRuntimes[key] = runtime
+
+                // 4. Evaluate whether this session has been inactive for >= idleTimeoutSeconds
+                let aiRecentlyActive: Bool
+                if !runtime.activeAIConversations.isEmpty {
+                    aiRecentlyActive = true
+                } else if let lastAI = runtime.lastAIActivityAt {
+                    aiRecentlyActive = now.timeIntervalSince(lastAI) < idleTimeoutSeconds
+                } else {
+                    aiRecentlyActive = false
+                }
+
+                let userRecentlyActive = tracksUserInput && (osIdleSeconds < idleTimeoutSeconds)
+
+                if !aiRecentlyActive && !userRecentlyActive {
+                    // Subtract idle time by closing at the last actual activity timestamp
+                    let stopAt = effectiveLastActivity(
+                        for: runtime,
+                        now: now,
+                        osIdleSeconds: osIdleSeconds,
+                        concurrentCount: concurrentCount
+                    )
+                    let closed = try stopKeyLocked(key: key, reason: .idleTimeout, at: stopAt)
+                    if let pid = closed?.projectId,
+                       let project = try store.fetchProject(id: pid) {
+                        newlyAutoStoppedProjects.append((pid, project.name))
+                    }
+                    didStateChange = true
+                }
+            }
+
+            if !newlyAutoStoppedProjects.isEmpty {
+                recordResumeOfferLocked(
+                    projects: newlyAutoStoppedProjects,
+                    reason: .idleTimeout,
+                    stoppedAt: now
+                )
+                if activeRuntimes.isEmpty {
+                    awaitingUserReturnForResumeOffer = true
+                }
+            }
+
+            // 5. Detect user activity returning right after an auto-stop (idle or sleep)
+            if activeRuntimes.isEmpty,
+               var offer = resumeOffer,
+               !offer.hasNotified,
+               awaitingUserReturnForResumeOffer {
+                let userReturned = (osIdleSeconds < 5.0) || (osIdleSeconds + 1.0 < lastObservedOSIdleSeconds)
+                if userReturned {
+                    offer.hasNotified = true
+                    resumeOffer = offer
+                    awaitingUserReturnForResumeOffer = false
+                    eventsToEmit.append(.resumeReminderTriggered(offer))
+                    didStateChange = true
+                }
+            }
+
+            lastObservedOSIdleSeconds = osIdleSeconds
+            if didStateChange {
+                eventsToEmit.insert(.stateChanged, at: 0)
+            }
+        }
+
+        for event in eventsToEmit {
+            emit(event)
+        }
+    }
+
+    public func handleSleep() throws {
+        let didStop: Bool = try withLock {
+            let now = clock.now
+            let closed = try stopAllLocked(reason: .sleep, at: now)
+            var stoppedProjects: [(UUID, String)] = []
+            for session in closed {
+                if let pid = session.projectId, let project = try store.fetchProject(id: pid) {
+                    stoppedProjects.append((pid, project.name))
+                }
+            }
+            if !stoppedProjects.isEmpty {
+                recordResumeOfferLocked(projects: stoppedProjects, reason: .sleep, stoppedAt: now)
+                awaitingUserReturnForResumeOffer = true
+            }
+            return !closed.isEmpty
+        }
+        if didStop {
+            emit(.stateChanged)
+        }
+    }
+
+    public func handleWake() {
+        withLock {
+            if resumeOffer != nil && activeRuntimes.isEmpty {
+                awaitingUserReturnForResumeOffer = true
+            }
+        }
+    }
+
+    @discardableResult
+    public func resumeFromOffer() throws -> [TimeSession] {
+        let resumed: [TimeSession] = try withLock {
+            guard let offer = resumeOffer else { return [] }
+            let ids = offer.projectIds
+            clearResumeOfferLocked()
+            var startedSessions: [TimeSession] = []
+            for pid in ids {
+                if let project = try store.fetchProject(id: pid), !project.isArchived {
+                    let s = try startProjectLocked(
+                        projectId: project.id,
+                        source: .manual,
+                        conversationId: nil,
+                        markTurnActive: false,
+                        exclusive: false,
+                        note: nil
+                    )
+                    startedSessions.append(s)
+                }
+            }
+            return startedSessions
+        }
+        if !resumed.isEmpty {
+            emit(.stateChanged)
+        }
+        return resumed
+    }
+
+    public func dismissResumeOffer() {
+        let changed: Bool = withLock {
+            guard resumeOffer != nil else { return false }
+            clearResumeOfferLocked()
+            return true
+        }
+        if changed {
+            emit(.stateChanged)
+        }
+    }
+
+    // MARK: - Snapshot
+
+    public func statusSnapshot() throws -> TimerStatusSnapshot {
+        try withLock {
+            let now = clock.now
+            let projects = try store.fetchProjects(includeArchived: false)
+            let closedDurations = try store.fetchClosedDurationByProject()
+            let projectMap = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
+
+            var activeSnapshots: [ActiveSessionSnapshot] = []
+            var activeElapsedByProject: [UUID: (elapsed: Int, isAIWorking: Bool, source: TriggerSource)] = [:]
+
+            for (_, runtime) in activeRuntimes {
+                let elapsed = max(0, Int(floor(now.timeIntervalSince(runtime.session.startedAt))))
+                let isAIWorking = !runtime.activeAIConversations.isEmpty
+                if let pid = runtime.session.projectId, let project = projectMap[pid] {
+                    activeElapsedByProject[pid] = (elapsed, isAIWorking, runtime.session.triggerSource)
+                    activeSnapshots.append(
+                        ActiveSessionSnapshot(
+                            sessionId: runtime.session.id,
+                            projectId: pid,
+                            projectName: project.name,
+                            colorHex: project.colorHex,
+                            isPending: false,
+                            startedAt: runtime.session.startedAt,
+                            elapsedSeconds: elapsed,
+                            triggerSource: runtime.session.triggerSource,
+                            isAIWorking: isAIWorking,
+                            aiConversationIds: Array(runtime.activeAIConversations).sorted()
+                        )
+                    )
+                } else {
+                    activeSnapshots.append(
+                        ActiveSessionSnapshot(
+                            sessionId: runtime.session.id,
+                            projectId: nil,
+                            projectName: "AI Project Detecting...",
+                            colorHex: "#6B7280",
+                            isPending: true,
+                            startedAt: runtime.session.startedAt,
+                            elapsedSeconds: elapsed,
+                            triggerSource: runtime.session.triggerSource,
+                            isAIWorking: isAIWorking,
+                            aiConversationIds: Array(runtime.activeAIConversations).sorted()
+                        )
+                    )
+                }
+            }
+
+            activeSnapshots.sort { $0.startedAt < $1.startedAt }
+
+            var summaries: [ProjectSummary] = []
+            var grandTotal = 0
+            for project in projects {
+                let closed = closedDurations[project.id] ?? 0
+                let activeInfo = activeElapsedByProject[project.id]
+                let activeElapsed = activeInfo?.elapsed ?? 0
+                let total = closed + activeElapsed
+                grandTotal += total
+                summaries.append(
+                    ProjectSummary(
+                        project: project,
+                        totalSeconds: total,
+                        isRunning: activeInfo != nil,
+                        activeElapsedSeconds: activeElapsed,
+                        isAIWorking: activeInfo?.isAIWorking ?? false,
+                        triggerSource: activeInfo?.source
+                    )
+                )
+            }
+
+            // Include pending session elapsed seconds in grand total so live work is reflected immediately
+            for snap in activeSnapshots where snap.isPending {
+                grandTotal += snap.elapsedSeconds
+            }
+
+            return TimerStatusSnapshot(
+                generatedAt: now,
+                activeSessions: activeSnapshots,
+                projects: summaries,
+                grandTotalSeconds: grandTotal,
+                resumeOffer: resumeOffer,
+                idleTimeoutSeconds: Int(idleTimeoutSeconds)
+            )
+        }
+    }
+
+    // MARK: - Private Helpers (must be called under lock)
+
+    private func startProjectLocked(
+        projectId: UUID,
+        source: TriggerSource,
+        conversationId: String?,
+        markTurnActive: Bool,
+        exclusive: Bool,
+        note: String?
+    ) throws -> TimeSession {
+        guard let project = try store.fetchProject(id: projectId), !project.isArchived else {
+            throw TaskTimerError.projectNotFound(projectId.uuidString)
+        }
+        let now = clock.now
+        clearResumeOfferLocked()
+
+        if exclusive {
+            for key in Array(activeRuntimes.keys) {
+                if case .project(let pid) = key, pid == projectId { continue }
+                try stopKeyLocked(key: key, reason: .switched, at: now)
+            }
+        }
+
+        let key = SessionKey.project(projectId)
+        if var existing = activeRuntimes[key] {
+            if source == .manual {
+                existing.lastUserActivityAt = now
+                existing.session.triggerSource = .manual
+            } else {
+                existing.lastAIActivityAt = now
+                if let conversationId, markTurnActive {
+                    existing.activeAIConversations.insert(conversationId)
+                }
+            }
+            activeRuntimes[key] = existing
+            return existing.session
+        }
+
+        let session = TimeSession(
+            projectId: projectId,
+            isPending: false,
+            startedAt: now,
+            endedAt: nil,
+            lastHeartbeatAt: now,
+            durationSeconds: 0,
+            triggerSource: source,
+            stopReason: nil,
+            aiConversationId: conversationId,
+            note: note
+        )
+        try store.insertSession(session)
+
+        var convSet: Set<String> = []
+        if let conversationId, markTurnActive {
+            convSet.insert(conversationId)
+        }
+
+        activeRuntimes[key] = ActiveRuntime(
+            session: session,
+            activeAIConversations: convSet,
+            lastAIActivityAt: source == .manual ? nil : now,
+            lastUserActivityAt: now,
+            lastPersistedHeartbeatAt: now
+        )
+        return session
+    }
+
+    @discardableResult
+    private func promotePendingOrStartLocked(
+        conversationId: String,
+        project: Project,
+        source: TriggerSource,
+        markTurnActive: Bool,
+        note: String?
+    ) throws -> TimeSession {
+        conversationToProject[conversationId] = project.id
+        let pendingKey = SessionKey.pending(conversationId)
+        let projectKey = SessionKey.project(project.id)
+        let now = clock.now
+
+        if var pendingRuntime = activeRuntimes.removeValue(forKey: pendingKey) {
+            if var existingProjectRuntime = activeRuntimes[projectKey] {
+                // Target project is already running; close pending session cleanly to avoid double counting
+                try store.closeSession(
+                    sessionId: pendingRuntime.session.id,
+                    endedAt: now,
+                    durationSeconds: 0,
+                    stopReason: .switched
+                )
+                existingProjectRuntime.lastAIActivityAt = now
+                if markTurnActive {
+                    existingProjectRuntime.activeAIConversations.insert(conversationId)
+                }
+                activeRuntimes[projectKey] = existingProjectRuntime
+                return existingProjectRuntime.session
+            } else {
+                // Seamlessly reassign pending session to the resolved project so zero elapsed seconds are lost
+                try store.reassignSession(sessionId: pendingRuntime.session.id, projectId: project.id, note: note)
+                pendingRuntime.session.projectId = project.id
+                pendingRuntime.session.isPending = false
+                pendingRuntime.session.triggerSource = source
+                if let note { pendingRuntime.session.note = note }
+                pendingRuntime.lastAIActivityAt = now
+                if markTurnActive {
+                    pendingRuntime.activeAIConversations.insert(conversationId)
+                }
+                activeRuntimes[projectKey] = pendingRuntime
+                return pendingRuntime.session
+            }
+        }
+
+        return try startProjectLocked(
+            projectId: project.id,
+            source: source,
+            conversationId: conversationId,
+            markTurnActive: markTurnActive,
+            exclusive: false,
+            note: note
+        )
+    }
+
+    private func findOrCreateProjectLocked(
+        name: String,
+        workspacePath: String?,
+        keywords: [String],
+        createIfMissing: Bool
+    ) throws -> (Project, Bool) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TaskTimerError.invalidInput("Project name must not be empty.")
+        }
+
+        if var existing = try store.fetchProject(named: trimmed) {
+            var changed = false
+            if existing.isArchived {
+                existing.isArchived = false
+                changed = true
+            }
+            if let workspacePath, !workspacePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let norm = ProjectMatcher.normalizePath(workspacePath)
+                if !existing.workspacePaths.contains(norm) {
+                    existing.workspacePaths.append(norm)
+                    existing.workspacePaths.sort()
+                    changed = true
+                }
+            }
+            for kw in keywords {
+                let t = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty && !existing.keywords.contains(t) {
+                    existing.keywords.append(t)
+                    existing.keywords.sort()
+                    changed = true
+                }
+            }
+            if changed {
+                existing.updatedAt = clock.now
+                try store.updateProject(existing)
+            }
+            return (existing, false)
+        }
+
+        guard createIfMissing else {
+            throw TaskTimerError.projectNotFound(trimmed)
+        }
+
+        let all = try store.fetchProjects(includeArchived: true)
+        let colorHex = ProjectColorPalette.colorHex(forIndex: all.count)
+        let paths = workspacePath.map { [ProjectMatcher.normalizePath($0)].filter { !$0.isEmpty } } ?? []
+        let cleanKeywords = Array(Set(keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        let now = clock.now
+        let created = Project(
+            name: trimmed,
+            colorHex: colorHex,
+            workspacePaths: paths,
+            keywords: cleanKeywords,
+            isArchived: false,
+            createdAt: now,
+            updatedAt: now
+        )
+        try store.insertProject(created)
+        return (created, true)
+    }
+
+    @discardableResult
+    private func stopProjectLocked(projectId: UUID, reason: StopReason, at stopTime: Date) throws -> TimeSession? {
+        try stopKeyLocked(key: .project(projectId), reason: reason, at: stopTime)
+    }
+
+    @discardableResult
+    private func stopAllLocked(reason: StopReason, at stopTime: Date) throws -> [TimeSession] {
+        var closed: [TimeSession] = []
+        for key in Array(activeRuntimes.keys) {
+            if let session = try stopKeyLocked(key: key, reason: reason, at: stopTime) {
+                closed.append(session)
+            }
+        }
+        return closed
+    }
+
+    @discardableResult
+    private func stopKeyLocked(key: SessionKey, reason: StopReason, at stopTime: Date) throws -> TimeSession? {
+        guard var runtime = activeRuntimes.removeValue(forKey: key) else {
+            return nil
+        }
+        let clampedEnd = max(runtime.session.startedAt, stopTime)
+        let duration = max(0, Int(floor(clampedEnd.timeIntervalSince(runtime.session.startedAt))))
+        try store.closeSession(
+            sessionId: runtime.session.id,
+            endedAt: clampedEnd,
+            durationSeconds: duration,
+            stopReason: reason
+        )
+        runtime.session.endedAt = clampedEnd
+        runtime.session.lastHeartbeatAt = clampedEnd
+        runtime.session.durationSeconds = duration
+        runtime.session.stopReason = reason
+        return runtime.session
+    }
+
+    private func effectiveLastActivity(
+        for runtime: ActiveRuntime,
+        now: Date,
+        osIdleSeconds: TimeInterval,
+        concurrentCount: Int
+    ) -> Date {
+        let tracksUserInput = runtime.session.triggerSource == .manual || concurrentCount == 1
+        var candidates: [Date] = [runtime.session.startedAt]
+        if let lastAI = runtime.lastAIActivityAt {
+            candidates.append(lastAI)
+        }
+        if tracksUserInput {
+            candidates.append(runtime.lastUserActivityAt)
+            if osIdleSeconds < idleTimeoutSeconds {
+                candidates.append(now.addingTimeInterval(-max(0, osIdleSeconds)))
+            }
+        }
+        let latest = candidates.max() ?? runtime.session.startedAt
+        return min(now, max(runtime.session.startedAt, latest))
+    }
+
+    private func recordResumeOfferLocked(
+        projects: [(UUID, String)],
+        reason: StopReason,
+        stoppedAt: Date
+    ) {
+        if var existing = resumeOffer, !existing.hasNotified {
+            var existingSet = Set(existing.projectIds)
+            for (pid, name) in projects where !existingSet.contains(pid) {
+                existing.projectIds.append(pid)
+                existing.projectNames.append(name)
+                existingSet.insert(pid)
+            }
+            resumeOffer = existing
+        } else {
+            resumeOffer = ResumeOffer(
+                projectIds: projects.map(\.0),
+                projectNames: projects.map(\.1),
+                stopReason: reason,
+                stoppedAt: stoppedAt,
+                hasNotified: false
+            )
+        }
+    }
+
+    private func clearResumeOfferLocked() {
+        resumeOffer = nil
+        awaitingUserReturnForResumeOffer = false
+    }
+}

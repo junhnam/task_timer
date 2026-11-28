@@ -1,0 +1,217 @@
+import AppKit
+import SwiftUI
+import TaskTimerCore
+
+struct MenuBarPopoverView: View {
+    @Bindable var viewModel: AppViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    @State private var quickProjectName: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Header with grand total
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("TaskTimer")
+                        .font(.headline)
+                    Text("延べ積み上げ: \(viewModel.snapshot.formattedGrandTotal)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("一覧を開く") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "dashboard")
+                }
+                .controlSize(.small)
+            }
+
+            // Resume Offer Banner
+            if let offer = viewModel.snapshot.resumeOffer {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bell.badge.fill")
+                            .foregroundStyle(.orange)
+                        Text(offer.stopReason == .sleep ? "スリープで自動停止しました" : "5分無操作で自動停止しました")
+                            .font(.caption.bold())
+                    }
+                    Text(offer.projectNames.joined(separator: " / "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    HStack(spacing: 8) {
+                        Button("再開する") {
+                            viewModel.resumeFromOffer()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button("閉じる") {
+                            viewModel.dismissResumeOffer()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            // Active Sessions Section
+            if !viewModel.snapshot.activeSessions.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("計測中 (\(viewModel.snapshot.activeSessions.count))")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("すべて停止") {
+                            viewModel.stopAll()
+                        }
+                        .controlSize(.mini)
+                    }
+
+                    ForEach(viewModel.snapshot.activeSessions) { session in
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(Color(hex: session.colorHex))
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 4) {
+                                    Text(session.projectName)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    if session.isAIWorking {
+                                        Text("AI")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(Color.purple.opacity(0.2), in: Capsule())
+                                            .foregroundStyle(.purple)
+                                    }
+                                }
+                            }
+                            Spacer()
+                            Text(session.formattedElapsed)
+                                .font(.system(.subheadline, design: .monospaced))
+                                .monospacedDigit()
+                            if let pid = session.projectId {
+                                Button {
+                                    viewModel.stopProject(id: pid)
+                                } label: {
+                                    Image(systemName: "stop.circle.fill")
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.plain)
+                                .help("停止")
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 8)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+
+            Divider()
+
+            // Projects list (independent toggle + focus switch)
+            if viewModel.snapshot.projects.isEmpty {
+                Text("プロジェクトがまだありません。下から作成してください。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(viewModel.snapshot.projects) { summary in
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(Color(hex: summary.project.colorHex))
+                                    .frame(width: 8, height: 8)
+                                Text(summary.project.name)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(summary.formattedTotal)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+
+                                Button {
+                                    viewModel.toggleProject(id: summary.id)
+                                } label: {
+                                    Image(systemName: summary.isRunning ? "stop.fill" : "play.fill")
+                                        .frame(width: 14, height: 14)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .tint(summary.isRunning ? .red : .accentColor)
+                                .help(summary.isRunning ? "停止" : "開始（並行稼働）")
+
+                                if !summary.isRunning && !viewModel.snapshot.activeSessions.isEmpty {
+                                    Button {
+                                        viewModel.switchExclusive(to: summary.id)
+                                    } label: {
+                                        Image(systemName: "arrow.triangle.swap")
+                                            .frame(width: 14, height: 14)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .help("他を止めてこのプロジェクトに切替")
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+
+            Divider()
+
+            // Quick add project
+            HStack(spacing: 6) {
+                TextField("新しいプロジェクト名...", text: $quickProjectName)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit { addQuickProject() }
+
+                Button("追加") {
+                    addQuickProject()
+                }
+                .controlSize(.small)
+                .disabled(quickProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            HStack {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(viewModel.serverRunning ? Color.green : Color.red)
+                        .frame(width: 6, height: 6)
+                    Text(viewModel.serverRunning ? "API :\(viewModel.serverPort)" : "API停止")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("終了") {
+                    viewModel.shutdown()
+                    NSApp.terminate(nil)
+                }
+                .controlSize(.mini)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(width: 350)
+    }
+
+    private func addQuickProject() {
+        let trimmed = quickProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        viewModel.createProject(name: trimmed)
+        quickProjectName = ""
+    }
+}

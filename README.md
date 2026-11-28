@@ -1,0 +1,91 @@
+# task_timer
+
+A lightweight, native macOS local task timer that tracks the exact time (down to the second) you invest across projects—both manually and automatically when working with AI coding/creative agents.
+
+Built with Swift & SwiftUI with zero external package dependencies.
+
+## Features
+
+- **Project-Based Cumulative Tracking (`HH:MM:SS`)**: Track total time invested per project and view your overall cumulative effort at a glance from the macOS menu bar and dashboard window.
+- **Concurrent & Switching Workflows**: Run multiple projects simultaneously (e.g., an AI coding session on Project A while working on Project B—1 minute each counts as 1 minute per project and 2 minutes total) or switch exclusively with one click.
+- **AI Agent Integration (Hooks + MCP)**:
+  - Automatically triggers and matches projects from workspace directories, git roots, or prompt keywords.
+  - Starts a pending session when context is ambiguous, then seamlessly reassigns initial elapsed seconds once the AI resolves an existing or new project via the built-in stdio MCP server (`task-timer mcp`).
+  - Keeps counting while the AI is actively thinking or running tools, even when you are not touching the keyboard/mouse.
+- **Smart Auto-Stop & Resume Reminder**:
+  - Automatically stops after **5 minutes of inactivity** and **subtracts the idle 5 minutes** so recorded time reflects actual work.
+  - Stops immediately on macOS sleep (`willSleepNotification` / `screensDidSleepNotification`).
+  - When you resume PC activity right after an auto-stop, sends a macOS local notification (with a one-click **Resume** action) plus an in-app banner so you never forget to restart your timer.
+- **Crash-Safe Local SQLite Storage**: Data is stored locally at `~/Library/Application Support/TaskTimer/task_timer.sqlite` with periodic checkpoints.
+
+## Requirements
+
+- macOS 14.0+
+- Xcode / Swift 6.0+
+
+## Build & Run
+
+```bash
+# Run unit & integration tests
+swift test
+
+# Build release TaskTimer.app bundle and task-timer CLI into ./dist/
+bash scripts/build-app.sh
+
+# Launch the menu bar app
+open dist/TaskTimer.app
+```
+
+Optionally copy the built artifacts into standard locations:
+
+```bash
+cp -R dist/TaskTimer.app /Applications/
+cp dist/task-timer /usr/local/bin/task-timer
+```
+
+## CLI Usage
+
+```bash
+task-timer status
+task-timer projects
+task-timer start "MyProject"
+task-timer start "FocusTask" --exclusive
+task-timer stop "MyProject"
+task-timer stop --all
+```
+
+## AI Agent Integration (Antigravity CLI / Generic)
+
+`task_timer` exposes a localhost-only HTTP API (`http://127.0.0.1:17420`), CLI hook handlers, and a stdio MCP server (`task-timer mcp`).
+
+### Antigravity CLI (`agy`)
+
+Inspect the planned configuration changes with `--dry-run`:
+
+```bash
+python3 integrations/agy/install.py \
+  --cli-path /path/to/task-timer \
+  --app-path /path/to/TaskTimer.app \
+  --dry-run
+```
+
+Apply the configuration (merges cleanly under the `"task-timer"` key without modifying other hooks/MCP servers):
+
+```bash
+python3 integrations/agy/install.py \
+  --cli-path /path/to/task-timer \
+  --app-path /path/to/TaskTimer.app
+```
+
+See `integrations/agy/hooks.sample.json` and `integrations/agy/mcp.sample.json` for manual setup or adapting to other AI agents.
+
+## Environment Variables
+
+- `TASK_TIMER_PORT`: Override local HTTP API port (default: `17420`)
+- `TASK_TIMER_DATA_DIR`: Override SQLite database directory (default: `~/Library/Application Support/TaskTimer`)
+- `TASK_TIMER_IDLE_SECONDS`: Override inactivity auto-stop timeout in seconds (default: `300`)
+- `TASK_TIMER_APP_PATH`: Explicit path to `TaskTimer.app` used by CLI auto-launch
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

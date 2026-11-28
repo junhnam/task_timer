@@ -1,0 +1,6 @@
+{
+  "task-timer": {
+    "command": "/usr/local/bin/task-timer",
+    "args": ["mcp"]
+  }
+}

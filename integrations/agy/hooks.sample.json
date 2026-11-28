@@ -1,0 +1,38 @@
+{
+  "task-timer": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "task-timer hook session-start",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "task-timer hook pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "task-timer hook tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "task-timer hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
