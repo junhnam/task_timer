@@ -44,8 +44,8 @@ open dist/TaskTimer.app
 Optionally copy the built artifacts into standard locations:
 
 ```bash
-cp -R dist/TaskTimer.app /Applications/
-cp dist/task-timer /usr/local/bin/task-timer
+ditto dist/TaskTimer.app /Applications/TaskTimer.app
+install -m 755 dist/task-timer /usr/local/bin/task-timer
 ```
 
 ### Launch at Login (Autostart)

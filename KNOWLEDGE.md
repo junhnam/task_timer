@@ -13,3 +13,4 @@
 - OS 無操作時間の取得には `IOKit` の `IOHIDSystem`（`HIDIdleTime` ナノ秒プロパティ）を第1優先とし、取得できない場合のみ `CGEventSource.secondsSinceLastEventType` の主要イベント（`.mouseMoved` / `.keyDown` 等）の最小値にフォールバックする（アクセシビリティ権限不要。なお Swift の `CGEventType` には `anyInputEventType` 定数が直接公開されていないためこの方式を採用）。
 - `UNUserNotificationCenter.current()` は `.app` バンドル（有効な `CFBundleIdentifier` を持つ `Info.plist` 付き）として起動された場合に有効になる。CLI や `swift run` で直接実行した場合にクラッシュしないよう、バンドル識別子を確認してから通知センターを初期化するガードを入れる必要がある。
 - Antigravity CLI（agy）のフックは `SessionStart` / `PreInvocation` / `PostInvocation` / `PreToolUse` / `PostToolUse` / `Stop` で共通フィールド `conversationId`, `cwd`, `workspacePaths`, `lastUserInput`, `hookEventName` を stdin JSON で渡す。フックは異常終了すると fail-closed になるイベントがあるため、必ず `exit 0` で終了させる。
+- Apple Silicon (arm64) macOS では、既に一度実行したバイナリ（例: `/usr/local/bin/task-timer`）を `cp` で同一 inode に上書きするとカーネルの署名キャッシュ不整合で `SIGKILL (137)` になる。更新時は `install -m 755`（新しい inode で置換）と `codesign --force --sign -` を使うこと。

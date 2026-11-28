@@ -53,3 +53,5 @@ EOF
 echo "Built:"
 echo "  App: ${APP_BUNDLE}"
 echo "  CLI: ${DIST_DIR}/task-timer"
+codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+codesign --force --sign - "${DIST_DIR}/task-timer" >/dev/null 2>&1 || true
