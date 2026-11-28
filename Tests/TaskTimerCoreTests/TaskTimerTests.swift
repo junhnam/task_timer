@@ -275,7 +275,7 @@ final class TaskTimerTests: XCTestCase {
             switch event {
             case .resumeReminderTriggered(let o): capture.reminders.append(o)
             case .autoResumed(let i): capture.autoResumed.append(i)
-            case .stateChanged: break
+            case .stateChanged, .sessionCompleted: break
             }
         }
 
@@ -493,7 +493,7 @@ final class TaskTimerTests: XCTestCase {
 
     func testLocalHTTPServerEndToEndIncludingPhase2LogsAndSettings() throws {
         let (engine, _, clock) = try makeEngine()
-        let server = LocalHTTPServer(engine: engine, port: 0)
+        let server = LocalHTTPServer(engine: engine, port: 0, authToken: "test-secret-token")
         try server.start()
         defer { server.stop() }
 
@@ -503,6 +503,7 @@ final class TaskTimerTests: XCTestCase {
         func send<B: Encodable, R: Decodable>(_ method: String, _ path: String, body: B?, as type: R.Type) throws -> R {
             var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
             req.httpMethod = method
+            req.setValue("Bearer \(server.apiToken)", forHTTPHeaderField: "Authorization")
             if let body {
                 req.httpBody = try TaskTimerJSON.makeEncoder().encode(body)
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -721,5 +722,90 @@ final class TaskTimerTests: XCTestCase {
             createIfMissing: true
         )
         XCTAssertTrue(res2.project.workspacePaths.isEmpty)
+    }
+
+    func testSyncSettingsShorthandURLResolution() {
+        XCTAssertEqual(
+            SyncSettings(enabled: true, remoteURL: "example/task-timer-data").resolvedRemoteURL,
+            "https://github.com/example/task-timer-data.git"
+        )
+        XCTAssertEqual(
+            SyncSettings(enabled: true, remoteURL: "https://github.com/example/repo.git").resolvedRemoteURL,
+            "https://github.com/example/repo.git"
+        )
+        XCTAssertEqual(
+            SyncSettings(enabled: true, remoteURL: "/tmp/local-bare.git").resolvedRemoteURL,
+            "/tmp/local-bare.git"
+        )
+    }
+
+    func testGitRepoBidirectionalSyncMergeRestoreAndTombstones() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("task_timer_git_sync_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        // Create a real local bare git repository acting as the private GitHub remote
+        let bareURL = tmpRoot.appendingPathComponent("remote.git", isDirectory: true)
+        let initProc = Process()
+        initProc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        initProc.arguments = ["init", "--bare", "-b", "main", bareURL.path]
+        try initProc.run()
+        initProc.waitUntilExit()
+        XCTAssertEqual(initProc.terminationStatus, 0)
+
+        // Device A setup
+        let storeA = try SQLiteStore(databaseURL: tmpRoot.appendingPathComponent("macA/task_timer.sqlite"))
+        let engineA = TimerEngine(store: storeA)
+        let syncA = SyncManager(
+            store: storeA,
+            transport: LocalGitRepoTransport(workingDirectory: tmpRoot.appendingPathComponent("macA/sync-repo"))
+        )
+        _ = try syncA.updateSettings(SyncSettings(enabled: true, remoteURL: bareURL.path))
+
+        let alpha = try engineA.createProject(name: "Alpha")
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let octStart = cal.date(from: DateComponents(year: 2026, month: 10, day: 15, hour: 10, minute: 0))!
+        let novStart = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 10, minute: 0))!
+        let sOct = try engineA.addManualSession(projectId: alpha.id, startedAt: octStart, endedAt: octStart.addingTimeInterval(600), summaryItems: ["Oct milestone"])
+        _ = try engineA.addManualSession(projectId: alpha.id, startedAt: novStart, endedAt: novStart.addingTimeInterval(900), summaryItems: ["Nov milestone"])
+
+        let resA1 = try syncA.syncNow()
+        XCTAssertTrue(resA1.pushedToRemote)
+        XCTAssertEqual(resA1.monthsSynced, 2)
+
+        // Device B (fresh Mac restoration)
+        let storeB = try SQLiteStore(databaseURL: tmpRoot.appendingPathComponent("macB/task_timer.sqlite"))
+        let engineB = TimerEngine(store: storeB)
+        let syncB = SyncManager(
+            store: storeB,
+            transport: LocalGitRepoTransport(workingDirectory: tmpRoot.appendingPathComponent("macB/sync-repo"))
+        )
+        _ = try syncB.updateSettings(SyncSettings(enabled: true, remoteURL: bareURL.path))
+
+        let resB1 = try syncB.syncNow()
+        XCTAssertEqual(resB1.projectsPulled, 1)
+        XCTAssertEqual(resB1.sessionsPulled, 2)
+        XCTAssertEqual(try engineB.statusSnapshot().grandTotalSeconds, 1500)
+
+        // Concurrent edits on both devices + deletion on Device B
+        _ = try engineA.addManualSession(projectId: alpha.id, startedAt: novStart.addingTimeInterval(3600), endedAt: novStart.addingTimeInterval(3900), summaryItems: ["From Mac A"])
+        let beta = try engineB.createProject(name: "Beta")
+        _ = try engineB.addManualSession(projectId: beta.id, startedAt: novStart.addingTimeInterval(7200), endedAt: novStart.addingTimeInterval(7400), summaryItems: ["From Mac B"])
+        try engineB.deleteSession(sessionId: sOct.id)
+
+        // Bidirectional sync without conflict
+        _ = try syncB.syncNow()
+        _ = try syncA.syncNow()
+        _ = try syncB.syncNow()
+
+        // Both devices must converge to identical totals (900 + 300 + 200 = 1400s; deleted 600s stays deleted!)
+        let snapA = try engineA.statusSnapshot()
+        let snapB = try engineB.statusSnapshot()
+        XCTAssertEqual(snapA.projects.count, 2)
+        XCTAssertEqual(snapB.projects.count, 2)
+        XCTAssertEqual(snapA.grandTotalSeconds, 1400)
+        XCTAssertEqual(snapB.grandTotalSeconds, 1400)
     }
 }

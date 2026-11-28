@@ -22,7 +22,10 @@ Built with Swift & SwiftUI with zero external package dependencies.
   - **Auto-Resume on Return** (configurable): Automatically resumes paused projects when you return within the configured gap window (with a one-click **Undo** action in the notification/banner), or prompts with a confirmation notification beyond the window.
   - **Associated App Auto-Resume**: Link macOS apps (e.g., `Xcode`, `Logic Pro`) to a project so bringing that app to the foreground automatically resumes the project.
   - Persists AI conversation-to-project mappings in SQLite so returning to an existing AI session resumes the right project even after app restarts.
-- **Crash-Safe Local SQLite Storage**: Data is stored locally at `~/Library/Application Support/TaskTimer/task_timer.sqlite` with periodic checkpoints.
+- **Crash-Safe Local SQLite + GitHub Private Repo Sync**:
+  - Data is stored locally at `~/Library/Application Support/TaskTimer/task_timer.sqlite` with periodic checkpoints.
+  - Optionally back up and sync `projects.json`, monthly `sessions/YYYY-MM.json`, and `deleted.json` (tombstones) to your own private GitHub repository using your existing `git` / `gh` Keychain credentials—no tokens stored in the app.
+  - Migrate to a new Mac in one command: `task-timer sync --repo <your-username>/<private-data-repo>`.
 
 ## Requirements
 
@@ -68,6 +71,9 @@ task-timer logs --today
 task-timer logs --days 7
 task-timer logs --date 2026-11-28
 task-timer summarize "MyProject" "PR: Add log summaries" "Refined idle auto-stop"
+task-timer sync --repo "your-username/task-timer-data"
+task-timer sync
+task-timer sync --status
 task-timer start "MyProject"
 task-timer start "FocusTask" --exclusive
 task-timer stop "MyProject"

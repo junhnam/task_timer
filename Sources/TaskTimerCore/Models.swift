@@ -39,6 +39,103 @@ public struct AutoControlSettings: Codable, Sendable, Equatable {
     }
 }
 
+public struct SyncSettings: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var remoteURL: String
+    public var autoSyncOnStop: Bool
+    public var autoSyncIntervalMinutes: Int
+
+    public init(
+        enabled: Bool = false,
+        remoteURL: String = "",
+        autoSyncOnStop: Bool = true,
+        autoSyncIntervalMinutes: Int = 30
+    ) {
+        self.enabled = enabled
+        self.remoteURL = remoteURL
+        self.autoSyncOnStop = autoSyncOnStop
+        self.autoSyncIntervalMinutes = max(5, autoSyncIntervalMinutes)
+    }
+
+    /// Normalizes shorthand "owner/repo" into an HTTPS GitHub URL, preserving full URLs or local paths.
+    public var resolvedRemoteURL: String {
+        let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.contains("://") || trimmed.hasPrefix("git@") || trimmed.hasPrefix("/") || trimmed.hasPrefix("file://") {
+            return trimmed
+        }
+        if trimmed.split(separator: "/").count == 2 {
+            return "https://github.com/\(trimmed).git"
+        }
+        return trimmed
+    }
+}
+
+public struct SyncResult: Codable, Sendable, Equatable {
+    public let syncedAt: Date
+    public let projectsPulled: Int
+    public let sessionsPulled: Int
+    public let projectsPushed: Int
+    public let sessionsPushed: Int
+    public let monthsSynced: Int
+    public let pushedToRemote: Bool
+    public let message: String
+
+    public init(
+        syncedAt: Date,
+        projectsPulled: Int,
+        sessionsPulled: Int,
+        projectsPushed: Int,
+        sessionsPushed: Int,
+        monthsSynced: Int,
+        pushedToRemote: Bool,
+        message: String
+    ) {
+        self.syncedAt = syncedAt
+        self.projectsPulled = projectsPulled
+        self.sessionsPulled = sessionsPulled
+        self.projectsPushed = projectsPushed
+        self.sessionsPushed = sessionsPushed
+        self.monthsSynced = monthsSynced
+        self.pushedToRemote = pushedToRemote
+        self.message = message
+    }
+}
+
+public struct SyncStatusSnapshot: Codable, Sendable, Equatable {
+    public let settings: SyncSettings
+    public let isSyncing: Bool
+    public let lastResult: SyncResult?
+    public let lastError: String?
+    public let localDatabaseBytes: Int64
+
+    public init(
+        settings: SyncSettings,
+        isSyncing: Bool,
+        lastResult: SyncResult?,
+        lastError: String?,
+        localDatabaseBytes: Int64
+    ) {
+        self.settings = settings
+        self.isSyncing = isSyncing
+        self.lastResult = lastResult
+        self.lastError = lastError
+        self.localDatabaseBytes = localDatabaseBytes
+    }
+}
+
+public struct TombstoneRecord: Codable, Sendable, Equatable {
+    public let entityType: String // "project" | "session"
+    public let entityId: UUID
+    public let deletedAt: Date
+
+    public init(entityType: String, entityId: UUID, deletedAt: Date) {
+        self.entityType = entityType
+        self.entityId = entityId
+        self.deletedAt = deletedAt
+    }
+}
+
 public struct Project: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: UUID
     public var name: String
@@ -480,7 +577,7 @@ public enum TaskTimerConfig {
         return defaultIdleTimeoutSeconds
     }
 
-    public static func defaultDatabaseURL() -> URL {
+    public static func defaultDataDirectoryURL() -> URL {
         let fm = FileManager.default
         let baseDir: URL
         if let customDir = ProcessInfo.processInfo.environment["TASK_TIMER_DATA_DIR"], !customDir.isEmpty {
@@ -491,7 +588,53 @@ public enum TaskTimerConfig {
             baseDir = appSupport.appendingPathComponent("TaskTimer", isDirectory: true)
         }
         try? fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
-        return baseDir.appendingPathComponent("task_timer.sqlite")
+        return baseDir
+    }
+
+    public static func defaultDatabaseURL() -> URL {
+        defaultDataDirectoryURL().appendingPathComponent("task_timer.sqlite")
+    }
+
+    public static func apiTokenURL() -> URL {
+        defaultDataDirectoryURL().appendingPathComponent("api_token")
+    }
+
+    public static func loadAPIToken() -> String? {
+        if let envToken = ProcessInfo.processInfo.environment["TASK_TIMER_API_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envToken.isEmpty {
+            return envToken
+        }
+        let url = apiTokenURL()
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
+    }
+
+    public static func loadOrCreateAPIToken() -> String {
+        if let existing = loadAPIToken() {
+            // Ensure restrictive permissions (0600) on existing token file
+            let url = apiTokenURL()
+            if FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+            return existing
+        }
+        var rng = SystemRandomNumberGenerator()
+        var bytes = [UInt8](repeating: 0, count: 32)
+        for i in 0..<bytes.count {
+            bytes[i] = UInt8.random(in: 0...255, using: &rng)
+        }
+        let token = bytes.map { String(format: "%02x", $0) }.joined()
+        let url = apiTokenURL()
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        if fd >= 0 {
+            let data = Data((token + "\n").utf8)
+            _ = data.withUnsafeBytes { ptr in
+                write(fd, ptr.baseAddress, data.count)
+            }
+            close(fd)
+        }
+        return token
     }
 }
 
@@ -501,6 +644,7 @@ public enum TaskTimerError: Error, LocalizedError, Sendable, Equatable {
     case sessionNotFound(String)
     case duplicateProjectName(String)
     case invalidInput(String)
+    case syncError(String)
 
     public var errorDescription: String? {
         switch self {
@@ -509,6 +653,7 @@ public enum TaskTimerError: Error, LocalizedError, Sendable, Equatable {
         case .sessionNotFound(let id): return "Session not found: \(id)"
         case .duplicateProjectName(let name): return "Project already exists: \(name)"
         case .invalidInput(let message): return "Invalid input: \(message)"
+        case .syncError(let message): return "Sync error: \(message)"
         }
     }
 }

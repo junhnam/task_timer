@@ -10,10 +10,12 @@ private final class HTTPResultBox: @unchecked Sendable {
 final class LocalAPIClient: @unchecked Sendable {
     let baseURL: URL
     let timeout: TimeInterval
+    private let explicitToken: String?
 
-    init(port: UInt16 = TaskTimerConfig.serverPort, timeout: TimeInterval = 2.0) {
+    init(port: UInt16 = TaskTimerConfig.serverPort, timeout: TimeInterval = 2.0, authToken: String? = nil) {
         self.baseURL = URL(string: "http://127.0.0.1:\(port)")!
         self.timeout = timeout
+        self.explicitToken = authToken
     }
 
     func isHealthy() -> Bool {
@@ -75,6 +77,9 @@ final class LocalAPIClient: @unchecked Sendable {
         req.httpMethod = method
         req.timeoutInterval = timeout
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token = explicitToken ?? TaskTimerConfig.loadAPIToken() {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         if let body {
             req.httpBody = try TaskTimerJSON.makeEncoder().encode(body)
             req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")

@@ -19,6 +19,8 @@ struct TaskTimerCLIMain {
             runLogs(args: Array(args.dropFirst()))
         case "summarize":
             runSummarize(args: Array(args.dropFirst()))
+        case "sync":
+            runSync(args: Array(args.dropFirst()))
         case "start":
             runStart(args: Array(args.dropFirst()))
         case "stop":
@@ -48,6 +50,7 @@ struct TaskTimerCLIMain {
           task-timer projects
           task-timer logs [--today | --days <n> | --date YYYY-MM-DD] [--json]
           task-timer summarize <project-name> <bullet1> [bullet2...]
+          task-timer sync [--repo <owner/repo-or-url>] [--status]
           task-timer start <project-name> [--exclusive] [--path <dir>] [--keyword <word>]
           task-timer stop [<project-name> | --all]
           task-timer resume
@@ -192,6 +195,57 @@ struct TaskTimerCLIMain {
             }
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func runSync(args: [String]) {
+        let client = LocalAPIClient(timeout: 30.0)
+        client.ensureAppRunningIfPossible()
+        do {
+            if args.contains("--status") {
+                let st = try client.request(method: "GET", path: "/api/v1/sync/status", body: Optional<Int>.none, responseType: SyncStatusSnapshot.self)
+                print("Sync enabled: \(st.settings.enabled)")
+                print("Remote: \(st.settings.remoteURL.isEmpty ? "(not set)" : st.settings.remoteURL)")
+                print("Auto-sync on stop: \(st.settings.autoSyncOnStop) | Interval: \(st.settings.autoSyncIntervalMinutes)m")
+                print("Local DB size: \(st.localDatabaseBytes) bytes")
+                if let res = st.lastResult {
+                    print("Last sync: \(res.syncedAt) — \(res.message)")
+                }
+                if let err = st.lastError {
+                    print("Last error: \(err)")
+                }
+                return
+            }
+
+            var repoOverride: String?
+            var i = 0
+            while i < args.count {
+                if args[i] == "--repo", i + 1 < args.count {
+                    repoOverride = args[i + 1]
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+
+            if let repoOverride {
+                let current = try client.request(method: "GET", path: "/api/v1/sync/status", body: Optional<Int>.none, responseType: SyncStatusSnapshot.self)
+                var nextSettings = current.settings
+                nextSettings.enabled = true
+                nextSettings.remoteURL = repoOverride
+                _ = try client.request(method: "PATCH", path: "/api/v1/sync/settings", body: nextSettings, responseType: SyncSettings.self)
+            }
+
+            let res = try client.request(
+                method: "POST",
+                path: "/api/v1/sync/now",
+                body: SyncNowRequest(remoteURL: repoOverride),
+                responseType: SyncResult.self
+            )
+            print(res.message)
+        } catch {
+            fputs("Sync error: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
     }

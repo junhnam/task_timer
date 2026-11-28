@@ -4,7 +4,9 @@ import TaskTimerCore
 
 public final class LocalHTTPServer: @unchecked Sendable {
     private let engine: TimerEngine
+    private let syncManager: SyncManager?
     private let requestedPort: UInt16
+    public let apiToken: String
     private let queue = DispatchQueue(label: "com.tasktimer.httpserver", qos: .userInitiated)
     private let lock = NSLock()
 
@@ -17,9 +19,16 @@ public final class LocalHTTPServer: @unchecked Sendable {
         return boundPort
     }
 
-    public init(engine: TimerEngine, port: UInt16 = TaskTimerConfig.serverPort) {
+    public init(
+        engine: TimerEngine,
+        syncManager: SyncManager? = nil,
+        port: UInt16 = TaskTimerConfig.serverPort,
+        authToken: String? = nil
+    ) {
         self.engine = engine
+        self.syncManager = syncManager
         self.requestedPort = port
+        self.apiToken = authToken ?? TaskTimerConfig.loadOrCreateAPIToken()
     }
 
     public func start() throws {
@@ -129,6 +138,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let method: String
         let path: String
         let queryItems: [String: String]
+        let headers: [String: String]
         let body: Data
     }
 
@@ -159,11 +169,13 @@ public final class LocalHTTPServer: @unchecked Sendable {
         }
 
         var contentLength = 0
+        var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[key] = val
                 if key == "content-length" {
-                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                     contentLength = Int(val) ?? 0
                 }
             }
@@ -176,10 +188,66 @@ public final class LocalHTTPServer: @unchecked Sendable {
         }
 
         let body = contentLength > 0 ? Data(data[bodyStart..<(bodyStart + contentLength)]) : Data()
-        return ParsedHTTPRequest(method: method, path: path, queryItems: queryMap, body: body)
+        return ParsedHTTPRequest(method: method, path: path, queryItems: queryMap, headers: headers, body: body)
+    }
+
+    private func isAllowedHost(_ rawHost: String?) -> Bool {
+        guard let rawHost = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawHost.isEmpty else {
+            return false
+        }
+        let port = actualPort > 0 ? actualPort : requestedPort
+        var allowed: Set<String> = ["127.0.0.1", "localhost", "[::1]"]
+        if port > 0 {
+            allowed.insert("127.0.0.1:\(port)")
+            allowed.insert("localhost:\(port)")
+            allowed.insert("[::1]:\(port)")
+        }
+        return allowed.contains(rawHost)
+    }
+
+    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let aBytes = Array(a.utf8)
+        let bBytes = Array(b.utf8)
+        guard aBytes.count == bBytes.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<aBytes.count {
+            diff |= aBytes[i] ^ bBytes[i]
+        }
+        return diff == 0
     }
 
     private func routeAndEncode(request: ParsedHTTPRequest) -> Data {
+        // 1. DNS Rebinding defense: strictly validate Host header
+        guard isAllowedHost(request.headers["host"]) else {
+            return jsonResponse(403, APIErrorResponse(error: "Forbidden host"))
+        }
+
+        // 2. CSRF defense: reject browser-originated requests carrying Origin header
+        if let origin = request.headers["origin"], !origin.isEmpty {
+            return jsonResponse(403, APIErrorResponse(error: "Cross-origin requests are forbidden"))
+        }
+
+        // 3. Bearer token authentication for all endpoints except minimal health check
+        if !(request.method == "GET" && request.path == "/api/v1/health") {
+            guard let authHeader = request.headers["authorization"],
+                  authHeader.hasPrefix("Bearer ") else {
+                return jsonResponse(401, APIErrorResponse(error: "Unauthorized"))
+            }
+            let supplied = String(authHeader.dropFirst("Bearer ".count)).trimmingCharacters(in: .whitespaces)
+            guard Self.constantTimeEquals(supplied, apiToken) else {
+                return jsonResponse(401, APIErrorResponse(error: "Unauthorized"))
+            }
+        }
+
+        // 4. Require application/json Content-Type on state-changing requests with a body
+        if (request.method == "POST" || request.method == "PATCH" || request.method == "PUT") && !request.body.isEmpty {
+            let ct = (request.headers["content-type"] ?? "").lowercased()
+            guard ct.hasPrefix("application/json") else {
+                return jsonResponse(415, APIErrorResponse(error: "Content-Type must be application/json"))
+            }
+        }
+
         do {
             switch (request.method, request.path) {
             case ("GET", "/api/v1/health"):
@@ -194,6 +262,27 @@ public final class LocalHTTPServer: @unchecked Sendable {
             case ("PATCH", "/api/v1/settings"):
                 let req = try decodeBody(AutoControlSettings.self, from: request.body)
                 return jsonResponse(200, try engine.updateSettings(req))
+
+            case ("GET", "/api/v1/sync/status"):
+                guard let syncManager else {
+                    return jsonResponse(501, APIErrorResponse(error: "Sync manager not configured"))
+                }
+                return jsonResponse(200, syncManager.statusSnapshot())
+
+            case ("PATCH", "/api/v1/sync/settings"):
+                guard let syncManager else {
+                    return jsonResponse(501, APIErrorResponse(error: "Sync manager not configured"))
+                }
+                let req = try decodeBody(SyncSettings.self, from: request.body)
+                return jsonResponse(200, try syncManager.updateSettings(req))
+
+            case ("POST", "/api/v1/sync/now"):
+                guard let syncManager else {
+                    return jsonResponse(501, APIErrorResponse(error: "Sync manager not configured"))
+                }
+                let req = request.body.isEmpty ? SyncNowRequest() : try decodeBody(SyncNowRequest.self, from: request.body)
+                let res = try syncManager.syncNow(overrideRemoteURL: req.remoteURL)
+                return jsonResponse(200, res)
 
             case ("GET", "/api/v1/projects"):
                 return jsonResponse(200, try engine.listProjects())
@@ -213,6 +302,10 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 let today = Date()
                 let fromDate = request.queryItems["from"].flatMap { LogAnalytics.parseDateKey($0) } ?? today
                 let toDate = request.queryItems["to"].flatMap { LogAnalytics.parseDateKey($0) } ?? fromDate
+                let daySpan = abs(Calendar.current.dateComponents([.day], from: fromDate, to: toDate).day ?? 0)
+                guard daySpan <= 366 else {
+                    return jsonResponse(400, APIErrorResponse(error: "Date range must not exceed 366 days"))
+                }
                 let projectId = request.queryItems["projectId"].flatMap(UUID.init(uuidString:))
                 let report = try engine.logsReport(from: fromDate, toInclusive: toDate, projectId: projectId)
                 return jsonResponse(200, report)
@@ -395,7 +488,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 return jsonResponse(409, APIErrorResponse(error: error.localizedDescription))
             case .invalidInput:
                 return jsonResponse(400, APIErrorResponse(error: error.localizedDescription))
-            case .databaseError:
+            case .databaseError, .syncError:
                 return jsonResponse(500, APIErrorResponse(error: error.localizedDescription))
             }
         } catch {
@@ -416,8 +509,12 @@ public final class LocalHTTPServer: @unchecked Sendable {
         case 200: reason = "OK"
         case 201: reason = "Created"
         case 400: reason = "Bad Request"
+        case 401: reason = "Unauthorized"
+        case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 409: reason = "Conflict"
+        case 415: reason = "Unsupported Media Type"
+        case 501: reason = "Not Implemented"
         default: reason = "Internal Server Error"
         }
         return Self.makeHTTPResponse(statusCode: statusCode, reason: reason, body: body)

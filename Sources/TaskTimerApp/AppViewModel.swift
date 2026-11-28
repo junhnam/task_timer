@@ -16,6 +16,7 @@ enum DashboardTab: String, CaseIterable, Identifiable {
 @Observable
 final class AppViewModel {
     private(set) var snapshot: TimerStatusSnapshot
+    private(set) var syncStatus: SyncStatusSnapshot
     private(set) var serverRunning: Bool = false
     private(set) var serverPort: UInt16 = TaskTimerConfig.serverPort
     private(set) var lastErrorMessage: String?
@@ -24,9 +25,12 @@ final class AppViewModel {
     var selectedDashboardTab: DashboardTab = .projects
 
     private let engine: TimerEngine
+    private let syncManager: SyncManager
     private let server: LocalHTTPServer
     private let activityMonitor = SystemActivityMonitor()
     private let notificationManager = NotificationManager()
+    private var lastAutoSyncTriggeredAt: Date = .distantPast
+    private var lastPeriodicSyncCheckedAt: Date = Date()
 
     init() {
         let dbURL = TaskTimerConfig.defaultDatabaseURL()
@@ -39,8 +43,11 @@ final class AppViewModel {
         }
 
         let engine = TimerEngine(store: store)
+        let syncManager = SyncManager(store: store)
         self.engine = engine
-        self.server = LocalHTTPServer(engine: engine, port: TaskTimerConfig.serverPort)
+        self.syncManager = syncManager
+        self.server = LocalHTTPServer(engine: engine, syncManager: syncManager, port: TaskTimerConfig.serverPort)
+        self.syncStatus = syncManager.statusSnapshot()
         self.snapshot = (try? engine.statusSnapshot()) ?? TimerStatusSnapshot(
             generatedAt: Date(),
             activeSessions: [],
@@ -63,6 +70,8 @@ final class AppViewModel {
                 case .stateChanged:
                     self.dataVersion &+= 1
                     self.refresh()
+                case .sessionCompleted:
+                    self.triggerAutoSyncIfEligible(reason: "session_completed")
                 case .resumeReminderTriggered(let offer):
                     self.notificationManager.sendResumeReminder(offer: offer)
                     self.refresh()
@@ -113,6 +122,7 @@ final class AppViewModel {
                 if let banner = self.recentAutoResume, Date().timeIntervalSince(banner.resumedAt) > 60 {
                     self.recentAutoResume = nil
                 }
+                self.checkPeriodicSync()
                 self.refresh()
             },
             onSleep: { [weak self] in
@@ -155,6 +165,71 @@ final class AppViewModel {
         if let updated = try? engine.statusSnapshot() {
             self.snapshot = updated
         }
+        self.syncStatus = syncManager.statusSnapshot()
+    }
+
+    // MARK: - Phase 3: GitHub Private Repo Sync
+
+    func updateSyncSettings(_ newSettings: SyncSettings) {
+        do {
+            _ = try syncManager.updateSettings(newSettings)
+            lastErrorMessage = nil
+            refresh()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func syncNow() {
+        let manager = syncManager
+        guard !manager.statusSnapshot().isSyncing else { return }
+        syncStatus = SyncStatusSnapshot(
+            settings: syncStatus.settings,
+            isSyncing: true,
+            lastResult: syncStatus.lastResult,
+            lastError: nil,
+            localDatabaseBytes: syncStatus.localDatabaseBytes
+        )
+        Task.detached(priority: .utility) {
+            let syncError: String?
+            do {
+                _ = try manager.syncNow()
+                syncError = nil
+            } catch {
+                syncError = error.localizedDescription
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.lastAutoSyncTriggeredAt = Date()
+                self.lastPeriodicSyncCheckedAt = Date()
+                if let syncError {
+                    self.lastErrorMessage = syncError
+                } else {
+                    self.lastErrorMessage = nil
+                }
+                self.dataVersion &+= 1
+                self.refresh()
+            }
+        }
+    }
+
+    private func triggerAutoSyncIfEligible(reason: String) {
+        let s = syncManager.currentSettings()
+        guard s.enabled, !s.resolvedRemoteURL.isEmpty, s.autoSyncOnStop else { return }
+        // Debounce rapid stops (minimum 30s between automatic syncs)
+        guard Date().timeIntervalSince(lastAutoSyncTriggeredAt) >= 30 else { return }
+        lastAutoSyncTriggeredAt = Date()
+        _ = reason
+        syncNow()
+    }
+
+    private func checkPeriodicSync() {
+        let s = syncManager.currentSettings()
+        guard s.enabled, !s.resolvedRemoteURL.isEmpty else { return }
+        let interval = TimeInterval(max(5, s.autoSyncIntervalMinutes) * 60)
+        guard Date().timeIntervalSince(lastPeriodicSyncCheckedAt) >= interval else { return }
+        lastPeriodicSyncCheckedAt = Date()
+        syncNow()
     }
 
     // MARK: - Computed Labels

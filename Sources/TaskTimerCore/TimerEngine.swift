@@ -11,6 +11,7 @@ public struct SystemClock: TimerClock {
 
 public enum TimerEngineEvent: Sendable, Equatable {
     case stateChanged
+    case sessionCompleted
     case resumeReminderTriggered(ResumeOffer)
     case autoResumed(AutoResumeNotificationInfo)
 }
@@ -540,6 +541,7 @@ public final class TimerEngine: @unchecked Sendable {
         }
         if stopped != nil {
             emit(.stateChanged)
+            emit(.sessionCompleted)
         }
         return stopped
     }
@@ -551,6 +553,7 @@ public final class TimerEngine: @unchecked Sendable {
         }
         if !stopped.isEmpty {
             emit(.stateChanged)
+            emit(.sessionCompleted)
         }
         return stopped
     }
@@ -1055,6 +1058,7 @@ public final class TimerEngine: @unchecked Sendable {
                 if activeRuntimes.isEmpty && osIdleSeconds >= currentIdleLimit {
                     awaitingUserReturnForResumeOffer = true
                 }
+                eventsToEmit.append(.sessionCompleted)
             } else if !newlyAutoStoppedAIProjects.isEmpty {
                 recordResumeOfferLocked(
                     projects: newlyAutoStoppedAIProjects,
@@ -1064,6 +1068,7 @@ public final class TimerEngine: @unchecked Sendable {
                 )
                 // Do not auto-restart AI projects purely on mouse/keyboard movement
                 awaitingUserReturnForResumeOffer = false
+                eventsToEmit.append(.sessionCompleted)
             }
 
             // Detect user activity returning right after an auto-stop (idle, sleep, or screen lock)

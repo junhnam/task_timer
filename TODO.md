@@ -27,3 +27,10 @@
 - [x] 自動テスト拡充（19/19 passed）・リリースビルド＆実機アプリ更新検証
 - [x] 自動停止トリガーの厳密化（AI 単独稼働時の別アプリ操作切り離し・App Nap 防止・残り時間表示）
 - [x] 日時ログのタスク内容箇条書きサマリ（`summary_items`・Git/PR 自動抽出・MCP `add_session_summary`・CLI `summarize`・UI 表示/編集）
+
+## Phase 3: クラウド退避・同期（GitHub プライベートリポジトリ）
+
+- [x] 同期モデル・`tombstones` マイグレーション・月別 JSON マージ同期 `SyncManager` 実装
+- [x] HTTP API（`/api/v1/sync/*`）・CLI（`task-timer sync`）・自動同期スケジューラ・設定 UI 実装
+- [x] 実 `git` 双方向同期＆復元テスト検証（23/23 passed）・リリースビルド・実機更新
+- [ ] （ユーザー確認後）退避用プライベートリポジトリ `junhnam/task-timer-data` 作成・初回同期＆公開リポジトリ push

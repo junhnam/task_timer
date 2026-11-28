@@ -265,6 +265,14 @@ public struct SimpleOKResponse: Codable, Sendable {
     }
 }
 
+public struct SyncNowRequest: Codable, Sendable {
+    public let remoteURL: String?
+
+    public init(remoteURL: String? = nil) {
+        self.remoteURL = remoteURL
+    }
+}
+
 public struct APIErrorResponse: Codable, Sendable {
     public let error: String
 

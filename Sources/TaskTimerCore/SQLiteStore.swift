@@ -8,8 +8,10 @@ public final class SQLiteStore: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    public let databaseURL: URL?
 
     public init(databaseURL: URL) throws {
+        self.databaseURL = databaseURL
         let dir = databaseURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var handle: OpaquePointer?
@@ -25,7 +27,9 @@ public final class SQLiteStore: @unchecked Sendable {
     }
 
     public init(inMemory: Bool) throws {
-        let path = inMemory ? ":memory:" : TaskTimerConfig.defaultDatabaseURL().path
+        let url = inMemory ? nil : TaskTimerConfig.defaultDatabaseURL()
+        self.databaseURL = url
+        let path = url?.path ?? ":memory:"
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         let rc = sqlite3_open_v2(path, &handle, flags, nil)
@@ -36,6 +40,20 @@ public final class SQLiteStore: @unchecked Sendable {
         }
         self.db = opened
         try configureAndMigrate()
+    }
+
+    public func databaseFileSizeBytes() -> Int64 {
+        guard let url = databaseURL else { return 0 }
+        let fm = FileManager.default
+        var total: Int64 = 0
+        for suffix in ["", "-wal", "-shm"] {
+            let path = url.path + suffix
+            if let attrs = try? fm.attributesOfItem(atPath: path),
+               let size = attrs[.size] as? NSNumber {
+                total += size.int64Value
+            }
+        }
+        return total
     }
 
     deinit {
@@ -107,6 +125,15 @@ public final class SQLiteStore: @unchecked Sendable {
                 CREATE TABLE IF NOT EXISTS app_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                """)
+
+            try exec("""
+                CREATE TABLE IF NOT EXISTS tombstones (
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    deleted_at REAL NOT NULL,
+                    PRIMARY KEY (entity_type, entity_id)
                 );
                 """)
         }
@@ -204,6 +231,114 @@ public final class SQLiteStore: @unchecked Sendable {
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw TaskTimerError.databaseError(lastErrorMessage())
             }
+        }
+    }
+
+    public func loadSyncSettings() throws -> SyncSettings {
+        try withLock {
+            let stmt = try prepare("SELECT value FROM app_settings WHERE key = 'sync_settings' LIMIT 1;")
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_step(stmt) == SQLITE_ROW,
+               let text = columnText(stmt, 0),
+               let data = text.data(using: .utf8),
+               let decoded = try? decoder.decode(SyncSettings.self, from: data) {
+                return decoded
+            }
+            return SyncSettings()
+        }
+    }
+
+    public func saveSyncSettings(_ settings: SyncSettings) throws {
+        try withLock {
+            let data = try encoder.encode(settings)
+            let text = String(data: data, encoding: .utf8) ?? "{}"
+            let stmt = try prepare("""
+                INSERT INTO app_settings (key, value) VALUES ('sync_settings', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, text, -1, sqliteTransient)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw TaskTimerError.databaseError(lastErrorMessage())
+            }
+        }
+    }
+
+    // MARK: - Tombstones & Sync Upserts
+
+    public func recordTombstone(entityType: String, entityId: UUID, deletedAt: Date = Date()) throws {
+        try withLock {
+            let stmt = try prepare("""
+                INSERT INTO tombstones (entity_type, entity_id, deleted_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(entity_type, entity_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at);
+                """)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, entityType, -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 2, entityId.uuidString, -1, sqliteTransient)
+            sqlite3_bind_double(stmt, 3, deletedAt.timeIntervalSince1970)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw TaskTimerError.databaseError(lastErrorMessage())
+            }
+        }
+    }
+
+    public func fetchTombstones() throws -> [TombstoneRecord] {
+        try withLock {
+            let stmt = try prepare("SELECT entity_type, entity_id, deleted_at FROM tombstones ORDER BY deleted_at ASC;")
+            defer { sqlite3_finalize(stmt) }
+            var results: [TombstoneRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let type = columnText(stmt, 0),
+                   let idStr = columnText(stmt, 1),
+                   let id = UUID(uuidString: idStr) {
+                    let deletedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2))
+                    results.append(TombstoneRecord(entityType: type, entityId: id, deletedAt: deletedAt))
+                }
+            }
+            return results
+        }
+    }
+
+    public func upsertProjectForSync(_ project: Project) throws {
+        try withLock {
+            if let existing = try fetchProject(id: project.id) {
+                if project.updatedAt >= existing.updatedAt {
+                    try updateProject(project)
+                }
+                return
+            }
+            // Handle rare case where another device created the same project name with a different UUID
+            if let sameName = try fetchProject(named: project.name), sameName.id != project.id {
+                if project.updatedAt > sameName.updatedAt {
+                    var renamed = sameName
+                    renamed.name = "\(sameName.name) (\(sameName.id.uuidString.prefix(4)))"
+                    try updateProject(renamed)
+                    try insertProject(project)
+                } else {
+                    var renamedIncoming = project
+                    renamedIncoming.name = "\(project.name) (\(project.id.uuidString.prefix(4)))"
+                    try insertProject(renamedIncoming)
+                }
+                return
+            }
+            try insertProject(project)
+        }
+    }
+
+    public func upsertSessionForSync(_ session: TimeSession) throws {
+        try withLock {
+            if let existing = try fetchSession(id: session.id) {
+                // Prefer closed over open, or higher heartbeat / richer summaries
+                let incomingBetter = (existing.endedAt == nil && session.endedAt != nil)
+                    || (session.lastHeartbeatAt > existing.lastHeartbeatAt)
+                    || (session.summaryItems.count > existing.summaryItems.count)
+                if incomingBetter {
+                    try updateSession(session)
+                }
+                return
+            }
+            try insertSession(session)
         }
     }
 
@@ -313,13 +448,16 @@ public final class SQLiteStore: @unchecked Sendable {
         }
     }
 
-    public func deleteProject(id: UUID) throws {
+    public func deleteProject(id: UUID, recordDeletion: Bool = true) throws {
         try withLock {
             let stmt = try prepare("DELETE FROM projects WHERE id = ?;")
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw TaskTimerError.databaseError(lastErrorMessage())
+            }
+            if recordDeletion {
+                try recordTombstone(entityType: "project", entityId: id)
             }
         }
     }
@@ -472,13 +610,16 @@ public final class SQLiteStore: @unchecked Sendable {
         }
     }
 
-    public func deleteSession(id: UUID) throws {
+    public func deleteSession(id: UUID, recordDeletion: Bool = true) throws {
         try withLock {
             let stmt = try prepare("DELETE FROM time_sessions WHERE id = ?;")
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw TaskTimerError.databaseError(lastErrorMessage())
+            }
+            if recordDeletion {
+                try recordTombstone(entityType: "session", entityId: id)
             }
         }
     }
