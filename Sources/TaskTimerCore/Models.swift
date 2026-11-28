@@ -4,14 +4,39 @@ public enum TriggerSource: String, Codable, Sendable, Equatable {
     case manual = "manual"
     case aiHook = "ai_hook"
     case aiMcp = "ai_mcp"
+    case autoResume = "auto_resume"
+    case appSwitch = "app_switch"
 }
 
 public enum StopReason: String, Codable, Sendable, Equatable {
     case manual = "manual"
     case idleTimeout = "idle_timeout"
     case sleep = "sleep"
+    case screenLock = "screen_lock"
     case switched = "switched"
     case crashRecovery = "crash_recovery"
+}
+
+public struct AutoControlSettings: Codable, Sendable, Equatable {
+    public var idleTimeoutSeconds: Int
+    public var stopOnSleepAndLock: Bool
+    public var autoResumeOnReturn: Bool
+    public var autoResumeMaxGapSeconds: Int
+    public var autoResumeOnAppSwitch: Bool
+
+    public init(
+        idleTimeoutSeconds: Int = Int(TaskTimerConfig.idleTimeoutSeconds),
+        stopOnSleepAndLock: Bool = true,
+        autoResumeOnReturn: Bool = true,
+        autoResumeMaxGapSeconds: Int = 3600,
+        autoResumeOnAppSwitch: Bool = true
+    ) {
+        self.idleTimeoutSeconds = max(5, idleTimeoutSeconds)
+        self.stopOnSleepAndLock = stopOnSleepAndLock
+        self.autoResumeOnReturn = autoResumeOnReturn
+        self.autoResumeMaxGapSeconds = max(60, autoResumeMaxGapSeconds)
+        self.autoResumeOnAppSwitch = autoResumeOnAppSwitch
+    }
 }
 
 public struct Project: Identifiable, Codable, Sendable, Equatable, Hashable {
@@ -20,6 +45,7 @@ public struct Project: Identifiable, Codable, Sendable, Equatable, Hashable {
     public var colorHex: String
     public var workspacePaths: [String]
     public var keywords: [String]
+    public var associatedApps: [String]
     public var isArchived: Bool
     public let createdAt: Date
     public var updatedAt: Date
@@ -30,6 +56,7 @@ public struct Project: Identifiable, Codable, Sendable, Equatable, Hashable {
         colorHex: String = ProjectColorPalette.defaultColorHex,
         workspacePaths: [String] = [],
         keywords: [String] = [],
+        associatedApps: [String] = [],
         isArchived: Bool = false,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -39,6 +66,7 @@ public struct Project: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.colorHex = colorHex
         self.workspacePaths = workspacePaths
         self.keywords = keywords
+        self.associatedApps = associatedApps
         self.isArchived = isArchived
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -49,7 +77,7 @@ public struct TimeSession: Identifiable, Codable, Sendable, Equatable {
     public let id: UUID
     public var projectId: UUID?
     public var isPending: Bool
-    public let startedAt: Date
+    public var startedAt: Date
     public var endedAt: Date?
     public var lastHeartbeatAt: Date
     public var durationSeconds: Int
@@ -186,6 +214,28 @@ public struct ResumeOffer: Codable, Sendable, Equatable {
     }
 }
 
+public struct AutoResumeNotificationInfo: Codable, Sendable, Equatable {
+    public let id: UUID
+    public let projectIds: [UUID]
+    public let projectNames: [String]
+    public let triggerSource: TriggerSource
+    public let resumedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        projectIds: [UUID],
+        projectNames: [String],
+        triggerSource: TriggerSource,
+        resumedAt: Date
+    ) {
+        self.id = id
+        self.projectIds = projectIds
+        self.projectNames = projectNames
+        self.triggerSource = triggerSource
+        self.resumedAt = resumedAt
+    }
+}
+
 public struct TimerStatusSnapshot: Codable, Sendable, Equatable {
     public let generatedAt: Date
     public let activeSessions: [ActiveSessionSnapshot]
@@ -193,6 +243,7 @@ public struct TimerStatusSnapshot: Codable, Sendable, Equatable {
     public let grandTotalSeconds: Int
     public let resumeOffer: ResumeOffer?
     public let idleTimeoutSeconds: Int
+    public let settings: AutoControlSettings
 
     public var formattedGrandTotal: String {
         DurationFormatter.format(grandTotalSeconds)
@@ -204,7 +255,8 @@ public struct TimerStatusSnapshot: Codable, Sendable, Equatable {
         projects: [ProjectSummary],
         grandTotalSeconds: Int,
         resumeOffer: ResumeOffer?,
-        idleTimeoutSeconds: Int
+        idleTimeoutSeconds: Int,
+        settings: AutoControlSettings = AutoControlSettings()
     ) {
         self.generatedAt = generatedAt
         self.activeSessions = activeSessions
@@ -212,6 +264,121 @@ public struct TimerStatusSnapshot: Codable, Sendable, Equatable {
         self.grandTotalSeconds = grandTotalSeconds
         self.resumeOffer = resumeOffer
         self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.settings = settings
+    }
+}
+
+// MARK: - Phase 2: Date-based Log Analytics Models
+
+public struct ProjectPeriodTotal: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { projectId?.uuidString ?? "pending" }
+    public let projectId: UUID?
+    public let projectName: String
+    public let colorHex: String
+    public let totalSeconds: Int
+
+    public var formattedTotal: String {
+        DurationFormatter.format(totalSeconds)
+    }
+
+    public init(projectId: UUID?, projectName: String, colorHex: String, totalSeconds: Int) {
+        self.projectId = projectId
+        self.projectName = projectName
+        self.colorHex = colorHex
+        self.totalSeconds = totalSeconds
+    }
+}
+
+public struct DailyLogSummary: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { dateKey }
+    public let dateKey: String // YYYY-MM-DD in local calendar
+    public let date: Date
+    public let totalSeconds: Int
+    public let sessionCount: Int
+    public let byProject: [ProjectPeriodTotal]
+
+    public var formattedTotal: String {
+        DurationFormatter.format(totalSeconds)
+    }
+
+    public init(
+        dateKey: String,
+        date: Date,
+        totalSeconds: Int,
+        sessionCount: Int,
+        byProject: [ProjectPeriodTotal]
+    ) {
+        self.dateKey = dateKey
+        self.date = date
+        self.totalSeconds = totalSeconds
+        self.sessionCount = sessionCount
+        self.byProject = byProject
+    }
+}
+
+public struct SessionLogEntry: Identifiable, Codable, Sendable, Equatable {
+    public var id: UUID { session.id }
+    public let session: TimeSession
+    public let projectName: String
+    public let colorHex: String
+    public let effectiveDurationSeconds: Int
+    public let isRunning: Bool
+
+    public var formattedDuration: String {
+        DurationFormatter.format(effectiveDurationSeconds)
+    }
+
+    public init(
+        session: TimeSession,
+        projectName: String,
+        colorHex: String,
+        effectiveDurationSeconds: Int,
+        isRunning: Bool
+    ) {
+        self.session = session
+        self.projectName = projectName
+        self.colorHex = colorHex
+        self.effectiveDurationSeconds = effectiveDurationSeconds
+        self.isRunning = isRunning
+    }
+}
+
+public struct LogsReport: Codable, Sendable, Equatable {
+    public let fromDateKey: String
+    public let toDateKey: String
+    public let totalSeconds: Int
+    public let activeDays: Int
+    public let averageActiveDaySeconds: Int
+    public let dailySummaries: [DailyLogSummary]
+    public let projectTotals: [ProjectPeriodTotal]
+    public let sessions: [SessionLogEntry]
+
+    public var formattedTotal: String {
+        DurationFormatter.format(totalSeconds)
+    }
+
+    public var formattedAverageActiveDay: String {
+        DurationFormatter.format(averageActiveDaySeconds)
+    }
+
+    public init(
+        fromDateKey: String,
+        toDateKey: String,
+        totalSeconds: Int,
+        activeDays: Int,
+        averageActiveDaySeconds: Int,
+        dailySummaries: [DailyLogSummary],
+        projectTotals: [ProjectPeriodTotal],
+        sessions: [SessionLogEntry]
+    ) {
+        self.fromDateKey = fromDateKey
+        self.toDateKey = toDateKey
+        self.totalSeconds = totalSeconds
+        self.activeDays = activeDays
+        self.averageActiveDaySeconds = averageActiveDaySeconds
+        self.dailySummaries = dailySummaries
+        self.projectTotals = projectTotals
+        self.sessions = sessions
     }
 }
 
@@ -284,6 +451,7 @@ public enum TaskTimerConfig {
 public enum TaskTimerError: Error, LocalizedError, Sendable, Equatable {
     case databaseError(String)
     case projectNotFound(String)
+    case sessionNotFound(String)
     case duplicateProjectName(String)
     case invalidInput(String)
 
@@ -291,6 +459,7 @@ public enum TaskTimerError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .databaseError(let message): return "Database error: \(message)"
         case .projectNotFound(let id): return "Project not found: \(id)"
+        case .sessionNotFound(let id): return "Session not found: \(id)"
         case .duplicateProjectName(let name): return "Project already exists: \(name)"
         case .invalidInput(let message): return "Invalid input: \(message)"
         }

@@ -9,11 +9,17 @@ final class SystemActivityMonitor {
     private var sleepObserver: NSObjectProtocol?
     private var screenSleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var appActivateObserver: NSObjectProtocol?
+    private var screenLockObserver: NSObjectProtocol?
+    private var screenUnlockObserver: NSObjectProtocol?
 
     func start(
         onTick: @escaping @MainActor (TimeInterval) -> Void,
         onSleep: @escaping @MainActor () -> Void,
-        onWake: @escaping @MainActor () -> Void
+        onWake: @escaping @MainActor () -> Void,
+        onScreenLock: @escaping @MainActor () -> Void,
+        onScreenUnlock: @escaping @MainActor () -> Void,
+        onAppActivated: @escaping @MainActor (String?, String?) -> Void
     ) {
         stop()
 
@@ -42,6 +48,36 @@ final class SystemActivityMonitor {
             Task { @MainActor in onWake() }
         }
 
+        appActivateObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundleId = app?.bundleIdentifier
+            let name = app?.localizedName
+            Task { @MainActor in
+                onAppActivated(bundleId, name)
+            }
+        }
+
+        let distCenter = DistributedNotificationCenter.default()
+        screenLockObserver = distCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in onScreenLock() }
+        }
+
+        screenUnlockObserver = distCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in onScreenUnlock() }
+        }
+
         let timer = Timer(timeInterval: 1.0, repeats: true) { _ in
             let idle = Self.currentOSIdleSeconds()
             Task { @MainActor in
@@ -59,9 +95,17 @@ final class SystemActivityMonitor {
         if let sleepObserver { wsCenter.removeObserver(sleepObserver) }
         if let screenSleepObserver { wsCenter.removeObserver(screenSleepObserver) }
         if let wakeObserver { wsCenter.removeObserver(wakeObserver) }
+        if let appActivateObserver { wsCenter.removeObserver(appActivateObserver) }
         sleepObserver = nil
         screenSleepObserver = nil
         wakeObserver = nil
+        appActivateObserver = nil
+
+        let distCenter = DistributedNotificationCenter.default()
+        if let screenLockObserver { distCenter.removeObserver(screenLockObserver) }
+        if let screenUnlockObserver { distCenter.removeObserver(screenUnlockObserver) }
+        screenLockObserver = nil
+        screenUnlockObserver = nil
     }
 
     nonisolated static func currentOSIdleSeconds() -> TimeInterval {

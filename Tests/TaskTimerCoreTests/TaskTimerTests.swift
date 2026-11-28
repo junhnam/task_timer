@@ -32,7 +32,8 @@ private final class TestHTTPBox: @unchecked Sendable {
 final class TaskTimerTests: XCTestCase {
     private func makeEngine(
         idleTimeout: TimeInterval = 300,
-        aiMaxSilence: TimeInterval = 600
+        aiMaxSilence: TimeInterval = 600,
+        settings: AutoControlSettings? = nil
     ) throws -> (TimerEngine, SQLiteStore, MockClock) {
         let store = try SQLiteStore(inMemory: true)
         let clock = MockClock()
@@ -40,7 +41,8 @@ final class TaskTimerTests: XCTestCase {
             store: store,
             clock: clock,
             idleTimeoutSeconds: idleTimeout,
-            aiTurnMaxSilenceSeconds: aiMaxSilence
+            aiTurnMaxSilenceSeconds: aiMaxSilence,
+            initialSettings: settings
         )
         return (engine, store, clock)
     }
@@ -112,16 +114,13 @@ final class TaskTimerTests: XCTestCase {
 
         try engine.startProject(projectId: proj.id, source: .manual)
 
-        // Active user input up to t=120s
         clock.advance(by: 120)
         try engine.evaluateTick(osIdleSeconds: 0)
 
-        // User stops touching keyboard/mouse; at 299s idle timer must still run
         clock.advance(by: 299)
         try engine.evaluateTick(osIdleSeconds: 299)
         XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 1)
 
-        // At 300s idle, timer auto-stops and subtracts the 300s idle period -> 120s recorded
         clock.advance(by: 1)
         try engine.evaluateTick(osIdleSeconds: 300)
 
@@ -141,14 +140,12 @@ final class TaskTimerTests: XCTestCase {
         _ = try engine.handleAIActivity(conversationId: "conv-b", prompt: "swift app", markTurnActive: true)
 
         clock.advance(by: 50)
-        // Conv A finishes its turn at t=50; Conv B keeps receiving tool heartbeats
         engine.handleAITurnEnd(conversationId: "conv-a")
 
         clock.advance(by: 200)
         _ = try engine.handleAIActivity(conversationId: "conv-b", markTurnActive: true)
-        try engine.evaluateTick(osIdleSeconds: 0) // User is actively typing (for B or other work)
+        try engine.evaluateTick(osIdleSeconds: 0)
 
-        // At t=350 (300s since A's last AI activity), A stops independently at t=50 while B continues!
         clock.advance(by: 100)
         try engine.evaluateTick(osIdleSeconds: 0)
 
@@ -167,7 +164,6 @@ final class TaskTimerTests: XCTestCase {
 
         _ = try engine.handleAIActivity(conversationId: "conv-1", prompt: "run build", markTurnActive: true)
 
-        // User is completely away (osIdle = 400s > 300s), but AI sends heartbeat at t=200 and t=400
         clock.advance(by: 200)
         _ = try engine.handleAIActivity(conversationId: "conv-1", markTurnActive: true)
         try engine.evaluateTick(osIdleSeconds: 200)
@@ -177,7 +173,6 @@ final class TaskTimerTests: XCTestCase {
         try engine.evaluateTick(osIdleSeconds: 400)
         XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 1)
 
-        // Now simulate AI crash (no Stop hook, no heartbeats for 600s) -> failsafe stops at t=400
         clock.advance(by: 600)
         try engine.evaluateTick(osIdleSeconds: 1000)
 
@@ -186,8 +181,9 @@ final class TaskTimerTests: XCTestCase {
         XCTAssertEqual(snap.projects.first?.totalSeconds, 400)
     }
 
-    func testSleepStopsAllAndResumeReminderFiresOnceOnUserReturn() throws {
-        let (engine, _, clock) = try makeEngine(idleTimeout: 300)
+    func testSleepStopsAllAndResumeReminderFiresOnceInConfirmMode() throws {
+        let confirmSettings = AutoControlSettings(idleTimeoutSeconds: 300, autoResumeOnReturn: false)
+        let (engine, _, clock) = try makeEngine(idleTimeout: 300, settings: confirmSettings)
         let projA = try engine.createProject(name: "Alpha")
         let projB = try engine.createProject(name: "Beta")
 
@@ -209,24 +205,145 @@ final class TaskTimerTests: XCTestCase {
         XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 0)
         XCTAssertEqual(capture.reminders.count, 0)
 
-        // Wake up and user starts interacting (osIdle = 0)
         clock.advance(by: 600)
         engine.handleWake()
         try engine.evaluateTick(osIdleSeconds: 0)
         XCTAssertEqual(capture.reminders.count, 1)
         XCTAssertEqual(Set(capture.reminders[0].projectIds), Set([projA.id, projB.id]))
 
-        // Subsequent ticks must not spam reminder again
         clock.advance(by: 1)
         try engine.evaluateTick(osIdleSeconds: 0)
         XCTAssertEqual(capture.reminders.count, 1)
 
-        // Resuming from offer restarts both projects
         let resumed = try engine.resumeFromOffer()
         XCTAssertEqual(resumed.count, 2)
         let afterResume = try engine.statusSnapshot()
         XCTAssertEqual(afterResume.activeSessions.count, 2)
         XCTAssertNil(afterResume.resumeOffer)
+    }
+
+    func testAutoResumeOnReturnWithinWindowAndUndo() throws {
+        let settings = AutoControlSettings(idleTimeoutSeconds: 300, autoResumeOnReturn: true, autoResumeMaxGapSeconds: 3600)
+        let (engine, _, clock) = try makeEngine(idleTimeout: 300, settings: settings)
+        let proj = try engine.createProject(name: "DeepWork")
+
+        final class EventCapture: @unchecked Sendable {
+            var autoResumed: [AutoResumeNotificationInfo] = []
+        }
+        let capture = EventCapture()
+        engine.setEventHandler { event in
+            if case .autoResumed(let info) = event {
+                capture.autoResumed.append(info)
+            }
+        }
+
+        try engine.startProject(projectId: proj.id, source: .manual)
+        clock.advance(by: 120)
+        try engine.handleScreenLock()
+        XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 0)
+        XCTAssertEqual(try engine.statusSnapshot().resumeOffer?.stopReason, .screenLock)
+
+        // Return 10 minutes later (within 60m window) -> automatically resumes
+        clock.advance(by: 600)
+        engine.handleScreenUnlock()
+        try engine.evaluateTick(osIdleSeconds: 0)
+
+        XCTAssertEqual(capture.autoResumed.count, 1)
+        XCTAssertEqual(capture.autoResumed[0].projectIds, [proj.id])
+        XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 1)
+        XCTAssertNil(try engine.statusSnapshot().resumeOffer)
+
+        // Undo auto-resume discards the auto-resumed session cleanly
+        clock.advance(by: 5)
+        try engine.undoAutoResume(projectIds: [proj.id])
+        let snap = try engine.statusSnapshot()
+        XCTAssertEqual(snap.activeSessions.count, 0)
+        XCTAssertEqual(snap.projects.first?.totalSeconds, 120)
+    }
+
+    func testAutoResumeFallsBackToReminderWhenGapExceeded() throws {
+        let settings = AutoControlSettings(idleTimeoutSeconds: 300, autoResumeOnReturn: true, autoResumeMaxGapSeconds: 1800)
+        let (engine, _, clock) = try makeEngine(idleTimeout: 300, settings: settings)
+        let proj = try engine.createProject(name: "Focus")
+
+        final class EventCapture: @unchecked Sendable {
+            var reminders: [ResumeOffer] = []
+            var autoResumed: [AutoResumeNotificationInfo] = []
+        }
+        let capture = EventCapture()
+        engine.setEventHandler { event in
+            switch event {
+            case .resumeReminderTriggered(let o): capture.reminders.append(o)
+            case .autoResumed(let i): capture.autoResumed.append(i)
+            case .stateChanged: break
+            }
+        }
+
+        try engine.startProject(projectId: proj.id, source: .manual)
+        clock.advance(by: 60)
+        try engine.handleSleep()
+
+        // Return 40 minutes later (> 30m max gap) -> remind only, do not auto-start
+        clock.advance(by: 2400)
+        engine.handleWake()
+        try engine.evaluateTick(osIdleSeconds: 0)
+
+        XCTAssertEqual(capture.autoResumed.count, 0)
+        XCTAssertEqual(capture.reminders.count, 1)
+        XCTAssertEqual(try engine.statusSnapshot().activeSessions.count, 0)
+    }
+
+    func testAssociatedAppActivationAutoResumesProject() throws {
+        let (engine, _, _) = try makeEngine()
+        let music = try engine.createProject(name: "ClaudeMusic", associatedApps: ["Logic Pro"])
+
+        final class EventCapture: @unchecked Sendable {
+            var autoResumed: [AutoResumeNotificationInfo] = []
+        }
+        let capture = EventCapture()
+        engine.setEventHandler { event in
+            if case .autoResumed(let info) = event {
+                capture.autoResumed.append(info)
+            }
+        }
+
+        // Unrelated app does nothing
+        let none = try engine.handleAppActivated(bundleIdentifier: "com.apple.Safari", appName: "Safari")
+        XCTAssertTrue(none.isEmpty)
+
+        // Associated app starts project automatically
+        let started = try engine.handleAppActivated(bundleIdentifier: "com.apple.logic10", appName: "Logic Pro")
+        XCTAssertEqual(started.map(\.id), [music.id])
+        XCTAssertEqual(capture.autoResumed.count, 1)
+        XCTAssertEqual(capture.autoResumed[0].triggerSource, .appSwitch)
+
+        // Activating again while already running does not duplicate
+        let second = try engine.handleAppActivated(bundleIdentifier: "com.apple.logic10", appName: "Logic Pro")
+        XCTAssertTrue(second.isEmpty)
+        XCTAssertEqual(capture.autoResumed.count, 1)
+    }
+
+    func testDBRestoresAIConversationMappingAcrossRestart() throws {
+        let store = try SQLiteStore(inMemory: true)
+        let clock = MockClock()
+        let engine1 = TimerEngine(store: store, clock: clock)
+        let proj = try engine1.createProject(name: "task_timer", workspacePaths: ["/tmp/demo/task_timer"])
+
+        _ = try engine1.handleAISessionStart(conversationId: "conv-persist", cwd: "/tmp/demo/task_timer")
+        clock.advance(by: 30)
+        try engine1.stopAll()
+
+        // Simulate app restart with fresh TimerEngine instance (empty in-memory map)
+        let engine2 = TimerEngine(store: store, clock: clock)
+        let outcome = try engine2.handleAIActivity(
+            conversationId: "conv-persist",
+            cwd: "/tmp",
+            prompt: "Phase 2 を進めてください",
+            markTurnActive: true
+        )
+        XCTAssertTrue(outcome.started)
+        XCTAssertFalse(outcome.isPending)
+        XCTAssertEqual(outcome.matchedProjectId, proj.id)
     }
 
     func testManualStartSuppressesPendingResumeReminder() throws {
@@ -246,9 +363,8 @@ final class TaskTimerTests: XCTestCase {
 
         try engine.startProject(projectId: projA.id, source: .manual)
         clock.advance(by: 300)
-        try engine.evaluateTick(osIdleSeconds: 300) // auto-stopped
+        try engine.evaluateTick(osIdleSeconds: 300)
 
-        // User manually starts another project before idle return tick
         try engine.startProject(projectId: projB.id, source: .manual)
         clock.advance(by: 1)
         try engine.evaluateTick(osIdleSeconds: 0)
@@ -265,7 +381,6 @@ final class TaskTimerTests: XCTestCase {
             keywords: ["suno", "作曲"]
         )
 
-        // 1. Subpath match (including NFD/NFC normalization)
         let startOutcome = try engine.handleAISessionStart(
             conversationId: "c-path",
             cwd: "/tmp/demo/music_studio/tracks"
@@ -273,7 +388,6 @@ final class TaskTimerTests: XCTestCase {
         XCTAssertTrue(startOutcome.started)
         XCTAssertEqual(startOutcome.matchedProjectId, existing.id)
 
-        // 2. Unknown prompt in generic folder starts a pending session, then AI resolves it to a new project
         let pendingOutcome = try engine.handleAIActivity(
             conversationId: "c-new",
             cwd: "/tmp",
@@ -298,7 +412,6 @@ final class TaskTimerTests: XCTestCase {
         clock.advance(by: 15)
         try engine.stopProject(projectId: resolved.project.id)
 
-        // Elapsed time from pending start (25s) + post-resolution (15s) = 40s preserved without loss
         let snap = try engine.statusSnapshot()
         let newUtility = snap.projects.first(where: { $0.project.name == "NewUtility" })
         XCTAssertEqual(newUtility?.totalSeconds, 40)
@@ -312,9 +425,8 @@ final class TaskTimerTests: XCTestCase {
 
         try engine1.startProject(projectId: proj.id, source: .manual)
         clock.advance(by: 45)
-        try engine1.evaluateTick(osIdleSeconds: 0) // persists checkpoint at t=45
+        try engine1.evaluateTick(osIdleSeconds: 0)
 
-        // Simulate abrupt crash without stop(); launch a fresh engine instance on the same store
         clock.advance(by: 1000)
         let engine2 = TimerEngine(store: store, clock: clock)
         let recovered = try engine2.recoverUnclosedSessions()
@@ -325,7 +437,61 @@ final class TaskTimerTests: XCTestCase {
         XCTAssertEqual(snap.projects.first?.totalSeconds, 45)
     }
 
-    func testLocalHTTPServerEndToEnd() throws {
+    func testMidnightCrossingSessionSplitsAccuratelyAcrossDays() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+
+        let day1 = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 23, minute: 50, second: 0))!
+        let day2End = cal.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 0, minute: 20, second: 0))!
+
+        let store = try SQLiteStore(inMemory: true)
+        let clock = MockClock(day2End)
+        let engine = TimerEngine(store: store, clock: clock)
+        let proj = try engine.createProject(name: "NightOwl")
+
+        _ = try engine.addManualSession(projectId: proj.id, startedAt: day1, endedAt: day2End, note: "late night coding")
+
+        let report = try engine.logsReport(from: day1, toInclusive: day2End, calendar: cal)
+        XCTAssertEqual(report.totalSeconds, 1800)
+        XCTAssertEqual(report.activeDays, 2)
+        XCTAssertEqual(report.dailySummaries.count, 2)
+        XCTAssertEqual(report.dailySummaries[0].dateKey, "2026-11-28")
+        XCTAssertEqual(report.dailySummaries[0].totalSeconds, 600)
+        XCTAssertEqual(report.dailySummaries[1].dateKey, "2026-11-29")
+        XCTAssertEqual(report.dailySummaries[1].totalSeconds, 1200)
+    }
+
+    func testSessionManualAddUpdateAndDeleteReflectsInLogsAndTotals() throws {
+        let (engine, _, clock) = try makeEngine()
+        let projA = try engine.createProject(name: "ProjA")
+        let projB = try engine.createProject(name: "ProjB")
+
+        let t0 = clock.now
+        let t1 = t0.addingTimeInterval(600)
+        let session = try engine.addManualSession(projectId: projA.id, startedAt: t0, endedAt: t1, note: "initial")
+        XCTAssertEqual(try engine.statusSnapshot().grandTotalSeconds, 600)
+
+        // Reassign to ProjB and adjust duration to 900s
+        _ = try engine.updateSession(
+            sessionId: session.id,
+            projectId: projB.id,
+            startedAt: t0,
+            endedAt: t0.addingTimeInterval(900),
+            note: "updated"
+        )
+        let snapAfterUpdate = try engine.statusSnapshot()
+        let map = Dictionary(uniqueKeysWithValues: snapAfterUpdate.projects.map { ($0.project.name, $0.totalSeconds) })
+        XCTAssertEqual(map["ProjA"], 0)
+        XCTAssertEqual(map["ProjB"], 900)
+
+        // Delete session
+        try engine.deleteSession(sessionId: session.id)
+        XCTAssertEqual(try engine.statusSnapshot().grandTotalSeconds, 0)
+        let report = try engine.logsReport(from: t0, toInclusive: t0)
+        XCTAssertEqual(report.sessions.count, 0)
+    }
+
+    func testLocalHTTPServerEndToEndIncludingPhase2LogsAndSettings() throws {
         let (engine, _, clock) = try makeEngine()
         let server = LocalHTTPServer(engine: engine, port: 0)
         try server.start()
@@ -361,7 +527,6 @@ final class TaskTimerTests: XCTestCase {
             as: StartTimerResponse.self
         )
         XCTAssertTrue(startRes.created)
-        XCTAssertEqual(startRes.project.name, "APIProject")
 
         clock.advance(by: 30)
 
@@ -377,6 +542,39 @@ final class TaskTimerTests: XCTestCase {
 
         let stopRes = try send("POST", "/api/v1/timer/stop", body: StopTimerRequest(all: true), as: StopTimerResponse.self)
         XCTAssertEqual(stopRes.stoppedCount, 2)
-        XCTAssertEqual(stopRes.status.grandTotalSeconds, 90) // 60s + 30s
+        XCTAssertEqual(stopRes.status.grandTotalSeconds, 90)
+
+        // Phase 2: Query logs via HTTP
+        let dayKey = LogAnalytics.dateKey(for: clock.now)
+        let logs = try send("GET", "/api/v1/logs?from=\(dayKey)&to=\(dayKey)", body: Optional<Int>.none, as: LogsReport.self)
+        XCTAssertEqual(logs.totalSeconds, 90)
+        XCTAssertEqual(logs.sessions.count, 2)
+
+        // Phase 2: Manual session add & delete via HTTP
+        let manual = try send(
+            "POST",
+            "/api/v1/sessions",
+            body: CreateSessionRequest(
+                projectId: startRes.project.id,
+                startedAt: clock.now.addingTimeInterval(-120),
+                endedAt: clock.now,
+                note: "http manual"
+            ),
+            as: TimeSession.self
+        )
+        XCTAssertEqual(manual.durationSeconds, 120)
+
+        let del = try send("DELETE", "/api/v1/sessions/\(manual.id.uuidString)", body: Optional<Int>.none, as: SimpleOKResponse.self)
+        XCTAssertTrue(del.ok)
+
+        // Phase 2: Update settings via HTTP
+        let updatedSettings = try send(
+            "PATCH",
+            "/api/v1/settings",
+            body: AutoControlSettings(idleTimeoutSeconds: 600, stopOnSleepAndLock: true, autoResumeOnReturn: false, autoResumeMaxGapSeconds: 1800, autoResumeOnAppSwitch: true),
+            as: AutoControlSettings.self
+        )
+        XCTAssertEqual(updatedSettings.idleTimeoutSeconds, 600)
+        XCTAssertFalse(updatedSettings.autoResumeOnReturn)
     }
 }

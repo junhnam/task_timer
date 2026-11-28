@@ -23,28 +23,36 @@ struct ProjectEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let existingProject: Project?
-    let onSave: (String, String, [String], [String]) -> Void
+    let runningApps: [String]
+    let onSave: (String, String, [String], [String], [String]) -> Void
 
     @State private var name: String
     @State private var colorHex: String
     @State private var workspacePathsText: String
     @State private var keywordsText: String
+    @State private var associatedAppsText: String
 
-    init(existingProject: Project? = nil, onSave: @escaping (String, String, [String], [String]) -> Void) {
+    init(
+        existingProject: Project? = nil,
+        runningApps: [String] = [],
+        onSave: @escaping (String, String, [String], [String], [String]) -> Void
+    ) {
         self.existingProject = existingProject
+        self.runningApps = runningApps
         self.onSave = onSave
         _name = State(initialValue: existingProject?.name ?? "")
         _colorHex = State(initialValue: existingProject?.colorHex ?? ProjectColorPalette.defaultColorHex)
         _workspacePathsText = State(initialValue: existingProject?.workspacePaths.joined(separator: "\n") ?? "")
         _keywordsText = State(initialValue: existingProject?.keywords.joined(separator: ", ") ?? "")
+        _associatedAppsText = State(initialValue: existingProject?.associatedApps.joined(separator: ", ") ?? "")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             Text(existingProject == nil ? "新規プロジェクト" : "プロジェクト編集")
                 .font(.title3.bold())
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text("プロジェクト名")
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
@@ -52,7 +60,7 @@ struct ProjectEditorSheet: View {
                     .textFieldStyle(.roundedBorder)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text("カラー")
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
@@ -73,7 +81,7 @@ struct ProjectEditorSheet: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text("紐づけフォルダパス（AI自動判定用・1行1パス）")
                         .font(.caption.bold())
@@ -86,18 +94,39 @@ struct ProjectEditorSheet: View {
                 }
                 TextEditor(text: $workspacePathsText)
                     .font(.system(.caption, design: .monospaced))
-                    .frame(height: 68)
+                    .frame(height: 60)
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
                             .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
                     )
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text("文脈キーワード（AI指示文からの自動判定用・カンマ区切り）")
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
                 TextField("例: suno, 作曲, 歌詞", text: $keywordsText)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("関連アプリ（前面にしたら自動再開・カンマ区切り）")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !runningApps.isEmpty {
+                        Menu("起動中アプリから追加") {
+                            ForEach(runningApps, id: \.self) { appName in
+                                Button(appName) {
+                                    appendAssociatedApp(appName)
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                TextField("例: Logic Pro, Xcode", text: $associatedAppsText)
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -117,7 +146,11 @@ struct ProjectEditorSheet: View {
                         .components(separatedBy: CharacterSet(charactersIn: ",、"))
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
-                    onSave(name, colorHex, paths, keywords)
+                    let apps = associatedAppsText
+                        .components(separatedBy: CharacterSet(charactersIn: ",、"))
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    onSave(name, colorHex, paths, keywords, apps)
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -126,7 +159,7 @@ struct ProjectEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 440)
+        .frame(width: 460)
     }
 
     private func pickFolder() {
@@ -141,6 +174,16 @@ struct ProjectEditorSheet: View {
             } else {
                 workspacePathsText = trimmed + "\n" + url.path
             }
+        }
+    }
+
+    private func appendAssociatedApp(_ appName: String) {
+        let current = associatedAppsText
+            .components(separatedBy: CharacterSet(charactersIn: ",、"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !current.contains(where: { $0.caseInsensitiveCompare(appName) == .orderedSame }) {
+            associatedAppsText = (current + [appName]).joined(separator: ", ")
         }
     }
 }

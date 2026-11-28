@@ -10,7 +10,7 @@ struct MenuBarPopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Header with grand total
+            // Header with grand total & quick tabs
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("TaskTimer")
@@ -20,11 +20,48 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("一覧を開く") {
+                Button("ログ") {
+                    viewModel.selectedDashboardTab = .logs
                     NSApp.activate(ignoringOtherApps: true)
                     openWindow(id: "dashboard")
                 }
                 .controlSize(.small)
+
+                Button("一覧") {
+                    viewModel.selectedDashboardTab = .projects
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "dashboard")
+                }
+                .controlSize(.small)
+            }
+
+            // Recent Auto-Resume Banner
+            if let autoResumed = viewModel.recentAutoResume {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(autoResumed.triggerSource == .appSwitch ? "関連アプリで自動開始" : "操作復帰で自動再開")
+                            .font(.caption.bold())
+                    }
+                    Text(autoResumed.projectNames.joined(separator: " / "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    HStack(spacing: 8) {
+                        Button("取り消す") {
+                            viewModel.undoAutoResume(projectIds: autoResumed.projectIds)
+                        }
+                        .controlSize(.mini)
+                        Button("OK") {
+                            viewModel.dismissAutoResumeBanner()
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             }
 
             // Resume Offer Banner
@@ -33,7 +70,7 @@ struct MenuBarPopoverView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "bell.badge.fill")
                             .foregroundStyle(.orange)
-                        Text(offer.stopReason == .sleep ? "スリープで自動停止しました" : "5分無操作で自動停止しました")
+                        Text(offerReasonLabel(offer.stopReason))
                             .font(.caption.bold())
                     }
                     Text(offer.projectNames.joined(separator: " / "))
@@ -116,7 +153,7 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
-            // Projects list (independent toggle + focus switch)
+            // Projects list
             if viewModel.snapshot.projects.isEmpty {
                 Text("プロジェクトがまだありません。下から作成してください。")
                     .font(.caption)
@@ -195,6 +232,15 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("設定") {
+                    viewModel.selectedDashboardTab = .settings
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "dashboard")
+                }
+                .controlSize(.mini)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+
                 Button("終了") {
                     viewModel.shutdown()
                     NSApp.terminate(nil)
@@ -205,7 +251,15 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 350)
+        .frame(width: 360)
+    }
+
+    private func offerReasonLabel(_ reason: StopReason) -> String {
+        switch reason {
+        case .sleep: return "スリープで自動停止しました"
+        case .screenLock: return "画面ロックで自動停止しました"
+        default: return "無操作で自動停止しました"
+        }
     }
 
     private func addQuickProject() {

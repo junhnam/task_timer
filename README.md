@@ -12,10 +12,15 @@ Built with Swift & SwiftUI with zero external package dependencies.
   - Automatically triggers and matches projects from workspace directories, git roots, or prompt keywords.
   - Starts a pending session when context is ambiguous, then seamlessly reassigns initial elapsed seconds once the AI resolves an existing or new project via the built-in stdio MCP server (`task-timer mcp`).
   - Keeps counting while the AI is actively thinking or running tools, even when you are not touching the keyboard/mouse.
-- **Smart Auto-Stop & Resume Reminder**:
-  - Automatically stops after **5 minutes of inactivity** and **subtracts the idle 5 minutes** so recorded time reflects actual work.
-  - Stops immediately on macOS sleep (`willSleepNotification` / `screensDidSleepNotification`).
-  - When you resume PC activity right after an auto-stop, sends a macOS local notification (with a one-click **Resume** action) plus an in-app banner so you never forget to restart your timer.
+- **Date-Based Log Management**:
+  - View **Daily / Weekly (7-day) / Monthly** stacked bar charts and project breakdowns with accurate midnight-crossing session splits.
+  - Inspect individual sessions (start/end time, trigger source, stop reason, notes) and manually add, edit, or delete session logs.
+- **Smart Auto-Stop & Comfort Auto-Resume**:
+  - Automatically stops after configurable inactivity (default **5 minutes**) and **subtracts the idle period** so recorded time reflects actual work.
+  - Stops immediately on macOS sleep (`willSleepNotification` / `screensDidSleepNotification`) and screen lock (`com.apple.screenIsLocked`).
+  - **Auto-Resume on Return** (configurable): Automatically resumes paused projects when you return within the configured gap window (with a one-click **Undo** action in the notification/banner), or prompts with a confirmation notification beyond the window.
+  - **Associated App Auto-Resume**: Link macOS apps (e.g., `Xcode`, `Logic Pro`) to a project so bringing that app to the foreground automatically resumes the project.
+  - Persists AI conversation-to-project mappings in SQLite so returning to an existing AI session resumes the right project even after app restarts.
 - **Crash-Safe Local SQLite Storage**: Data is stored locally at `~/Library/Application Support/TaskTimer/task_timer.sqlite` with periodic checkpoints.
 
 ## Requirements
@@ -58,6 +63,9 @@ bash scripts/autostart.sh disable
 ```bash
 task-timer status
 task-timer projects
+task-timer logs --today
+task-timer logs --days 7
+task-timer logs --date 2026-11-28
 task-timer start "MyProject"
 task-timer start "FocusTask" --exclusive
 task-timer stop "MyProject"

@@ -128,6 +128,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     private struct ParsedHTTPRequest {
         let method: String
         let path: String
+        let queryItems: [String: String]
         let body: Data
     }
 
@@ -147,7 +148,15 @@ public final class LocalHTTPServer: @unchecked Sendable {
         guard parts.count >= 2 else { return nil }
         let method = String(parts[0]).uppercased()
         let rawTarget = String(parts[1])
-        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+
+        let components = URLComponents(string: "http://localhost" + rawTarget)
+        let path = components?.path ?? rawTarget
+        var queryMap: [String: String] = [:]
+        for item in components?.queryItems ?? [] {
+            if let val = item.value {
+                queryMap[item.name] = val
+            }
+        }
 
         var contentLength = 0
         for line in lines.dropFirst() {
@@ -167,7 +176,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         }
 
         let body = contentLength > 0 ? Data(data[bodyStart..<(bodyStart + contentLength)]) : Data()
-        return ParsedHTTPRequest(method: method, path: path, body: body)
+        return ParsedHTTPRequest(method: method, path: path, queryItems: queryMap, body: body)
     }
 
     private func routeAndEncode(request: ParsedHTTPRequest) -> Data {
@@ -179,6 +188,13 @@ public final class LocalHTTPServer: @unchecked Sendable {
             case ("GET", "/api/v1/status"):
                 return jsonResponse(200, try engine.statusSnapshot())
 
+            case ("GET", "/api/v1/settings"):
+                return jsonResponse(200, engine.currentSettings())
+
+            case ("PATCH", "/api/v1/settings"):
+                let req = try decodeBody(AutoControlSettings.self, from: request.body)
+                return jsonResponse(200, try engine.updateSettings(req))
+
             case ("GET", "/api/v1/projects"):
                 return jsonResponse(200, try engine.listProjects())
 
@@ -188,9 +204,28 @@ public final class LocalHTTPServer: @unchecked Sendable {
                     name: req.name,
                     colorHex: req.colorHex,
                     workspacePaths: req.workspacePaths ?? [],
-                    keywords: req.keywords ?? []
+                    keywords: req.keywords ?? [],
+                    associatedApps: req.associatedApps ?? []
                 )
                 return jsonResponse(201, project)
+
+            case ("GET", "/api/v1/logs"):
+                let today = Date()
+                let fromDate = request.queryItems["from"].flatMap { LogAnalytics.parseDateKey($0) } ?? today
+                let toDate = request.queryItems["to"].flatMap { LogAnalytics.parseDateKey($0) } ?? fromDate
+                let projectId = request.queryItems["projectId"].flatMap(UUID.init(uuidString:))
+                let report = try engine.logsReport(from: fromDate, toInclusive: toDate, projectId: projectId)
+                return jsonResponse(200, report)
+
+            case ("POST", "/api/v1/sessions"):
+                let req = try decodeBody(CreateSessionRequest.self, from: request.body)
+                let created = try engine.addManualSession(
+                    projectId: req.projectId,
+                    startedAt: req.startedAt,
+                    endedAt: req.endedAt,
+                    note: req.note
+                )
+                return jsonResponse(201, created)
 
             case ("POST", "/api/v1/timer/start"):
                 let req = try decodeBody(StartTimerRequest.self, from: request.body)
@@ -305,6 +340,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                             colorHex: req.colorHex,
                             workspacePaths: req.workspacePaths,
                             keywords: req.keywords,
+                            associatedApps: req.associatedApps,
                             isArchived: req.isArchived
                         )
                         return jsonResponse(200, updated)
@@ -312,12 +348,31 @@ public final class LocalHTTPServer: @unchecked Sendable {
                         try engine.deleteProject(id: id)
                         return jsonResponse(200, SimpleOKResponse(ok: true))
                     }
+                } else if request.path.hasPrefix("/api/v1/sessions/") {
+                    let idStr = String(request.path.dropFirst("/api/v1/sessions/".count))
+                    guard let id = UUID(uuidString: idStr) else {
+                        return jsonResponse(400, APIErrorResponse(error: "Invalid session UUID"))
+                    }
+                    if request.method == "PATCH" {
+                        let req = try decodeBody(UpdateSessionRequest.self, from: request.body)
+                        let updated = try engine.updateSession(
+                            sessionId: id,
+                            projectId: req.projectId,
+                            startedAt: req.startedAt,
+                            endedAt: req.endedAt,
+                            note: req.note
+                        )
+                        return jsonResponse(200, updated)
+                    } else if request.method == "DELETE" {
+                        try engine.deleteSession(sessionId: id)
+                        return jsonResponse(200, SimpleOKResponse(ok: true))
+                    }
                 }
                 return jsonResponse(404, APIErrorResponse(error: "Not Found: \(request.method) \(request.path)"))
             }
         } catch let error as TaskTimerError {
             switch error {
-            case .projectNotFound:
+            case .projectNotFound, .sessionNotFound:
                 return jsonResponse(404, APIErrorResponse(error: error.localizedDescription))
             case .duplicateProjectName:
                 return jsonResponse(409, APIErrorResponse(error: error.localizedDescription))

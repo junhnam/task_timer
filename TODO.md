@@ -18,7 +18,10 @@
 - [x] ログイン時自動起動（LaunchAgent `com.tasktimer.app`）の設定・`scripts/autostart.sh` 追加
 - [x] GitHub 公開リポジトリ `junhnam/task_timer` 作成・push
 
-## Phase 2: 将来拡張
+## Phase 2: 日時別ログ管理・快適な自動再開/停止
 
-- [ ] 日時別の時間ログ管理画面（日別・週別・月別サマリ）
-- [ ] セッション履歴の手動修正・エクスポート
+- [x] コア層拡張（`associatedApps`・`StopReason.screenLock`・`app_settings` 無破壊マイグレーション・日別分割集計 `LogAnalytics`・セッション CRUD）
+- [x] 自動再開/停止エンジン拡張（操作復帰自動再開・有効ウィンドウ・関連アプリ自動再開・DB 会話復元）
+- [x] HTTP API & CLI 拡張（`/api/v1/logs`, `/api/v1/sessions`, `/api/v1/settings`, `task-timer logs`）
+- [x] SwiftUI UI 拡張（ダッシュボードタブ化：プロジェクト / 日時別ログ / 自動制御設定、棒グラフ、セッション編集/手動追加、自動再開通知）
+- [x] 自動テスト拡充（17/17 passed）・リリースビルド＆実機アプリ更新検証

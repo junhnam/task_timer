@@ -68,7 +68,10 @@ final class LocalAPIClient: @unchecked Sendable {
         body: Body?,
         responseType: Response.Type
     ) throws -> Response {
-        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        guard let url = URL(string: path, relativeTo: baseURL) else {
+            throw TaskTimerError.invalidInput("Invalid path: \(path)")
+        }
+        var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
         req.setValue("application/json", forHTTPHeaderField: "Accept")

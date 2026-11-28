@@ -5,12 +5,20 @@ public struct CreateProjectRequest: Codable, Sendable {
     public let colorHex: String?
     public let workspacePaths: [String]?
     public let keywords: [String]?
+    public let associatedApps: [String]?
 
-    public init(name: String, colorHex: String? = nil, workspacePaths: [String]? = nil, keywords: [String]? = nil) {
+    public init(
+        name: String,
+        colorHex: String? = nil,
+        workspacePaths: [String]? = nil,
+        keywords: [String]? = nil,
+        associatedApps: [String]? = nil
+    ) {
         self.name = name
         self.colorHex = colorHex
         self.workspacePaths = workspacePaths
         self.keywords = keywords
+        self.associatedApps = associatedApps
     }
 }
 
@@ -19,6 +27,7 @@ public struct UpdateProjectRequest: Codable, Sendable {
     public let colorHex: String?
     public let workspacePaths: [String]?
     public let keywords: [String]?
+    public let associatedApps: [String]?
     public let isArchived: Bool?
 
     public init(
@@ -26,13 +35,43 @@ public struct UpdateProjectRequest: Codable, Sendable {
         colorHex: String? = nil,
         workspacePaths: [String]? = nil,
         keywords: [String]? = nil,
+        associatedApps: [String]? = nil,
         isArchived: Bool? = nil
     ) {
         self.name = name
         self.colorHex = colorHex
         self.workspacePaths = workspacePaths
         self.keywords = keywords
+        self.associatedApps = associatedApps
         self.isArchived = isArchived
+    }
+}
+
+public struct CreateSessionRequest: Codable, Sendable {
+    public let projectId: UUID
+    public let startedAt: Date
+    public let endedAt: Date
+    public let note: String?
+
+    public init(projectId: UUID, startedAt: Date, endedAt: Date, note: String? = nil) {
+        self.projectId = projectId
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.note = note
+    }
+}
+
+public struct UpdateSessionRequest: Codable, Sendable {
+    public let projectId: UUID?
+    public let startedAt: Date?
+    public let endedAt: Date?
+    public let note: String?
+
+    public init(projectId: UUID? = nil, startedAt: Date? = nil, endedAt: Date? = nil, note: String? = nil) {
+        self.projectId = projectId
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.note = note
     }
 }
 
@@ -182,7 +221,7 @@ public struct HealthResponse: Codable, Sendable {
     public let ok: Bool
     public let version: String
 
-    public init(ok: Bool = true, version: String = "0.1.0") {
+    public init(ok: Bool = true, version: String = "0.2.0") {
         self.ok = ok
         self.version = version
     }

@@ -1,7 +1,16 @@
+import AppKit
 import Foundation
 import Observation
 import TaskTimerCore
 import TaskTimerServer
+
+enum DashboardTab: String, CaseIterable, Identifiable {
+    case projects = "プロジェクト"
+    case logs = "日時別ログ"
+    case settings = "自動制御設定"
+
+    var id: String { rawValue }
+}
 
 @MainActor
 @Observable
@@ -10,6 +19,9 @@ final class AppViewModel {
     private(set) var serverRunning: Bool = false
     private(set) var serverPort: UInt16 = TaskTimerConfig.serverPort
     private(set) var lastErrorMessage: String?
+    private(set) var recentAutoResume: AutoResumeNotificationInfo?
+    private(set) var dataVersion: Int = 0
+    var selectedDashboardTab: DashboardTab = .projects
 
     private let engine: TimerEngine
     private let server: LocalHTTPServer
@@ -22,7 +34,6 @@ final class AppViewModel {
         do {
             store = try SQLiteStore(databaseURL: dbURL)
         } catch {
-            // Fallback to in-memory store if disk path fails unexpectedly
             store = try! SQLiteStore(inMemory: true)
             self.lastErrorMessage = "DB初期化エラー（一時モードで起動）: \(error.localizedDescription)"
         }
@@ -50,9 +61,15 @@ final class AppViewModel {
                 guard let self else { return }
                 switch event {
                 case .stateChanged:
+                    self.dataVersion &+= 1
                     self.refresh()
                 case .resumeReminderTriggered(let offer):
                     self.notificationManager.sendResumeReminder(offer: offer)
+                    self.refresh()
+                case .autoResumed(let info):
+                    self.recentAutoResume = info
+                    self.notificationManager.sendAutoResumedNotification(info: info)
+                    self.dataVersion &+= 1
                     self.refresh()
                 }
             }
@@ -67,6 +84,11 @@ final class AppViewModel {
             onDismiss: { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.dismissResumeOffer()
+                }
+            },
+            onUndoAutoResume: { [weak self] ids in
+                Task { @MainActor [weak self] in
+                    self?.undoAutoResume(projectIds: ids)
                 }
             }
         )
@@ -84,6 +106,9 @@ final class AppViewModel {
             onTick: { [weak self] osIdle in
                 guard let self else { return }
                 try? self.engine.evaluateTick(osIdleSeconds: osIdle)
+                if let banner = self.recentAutoResume, Date().timeIntervalSince(banner.resumedAt) > 60 {
+                    self.recentAutoResume = nil
+                }
                 self.refresh()
             },
             onSleep: { [weak self] in
@@ -94,6 +119,21 @@ final class AppViewModel {
             onWake: { [weak self] in
                 guard let self else { return }
                 self.engine.handleWake()
+                self.refresh()
+            },
+            onScreenLock: { [weak self] in
+                guard let self else { return }
+                try? self.engine.handleScreenLock()
+                self.refresh()
+            },
+            onScreenUnlock: { [weak self] in
+                guard let self else { return }
+                self.engine.handleScreenUnlock()
+                self.refresh()
+            },
+            onAppActivated: { [weak self] bundleId, appName in
+                guard let self else { return }
+                _ = try? self.engine.handleAppActivated(bundleIdentifier: bundleId, appName: appName)
                 self.refresh()
             }
         )
@@ -140,28 +180,50 @@ final class AppViewModel {
         return "timer"
     }
 
-    // MARK: - Actions
+    // MARK: - Project & Timer Actions
 
-    func createProject(name: String, colorHex: String? = nil, workspacePaths: [String] = [], keywords: [String] = []) {
+    func createProject(
+        name: String,
+        colorHex: String? = nil,
+        workspacePaths: [String] = [],
+        keywords: [String] = [],
+        associatedApps: [String] = []
+    ) {
         do {
-            _ = try engine.createProject(name: name, colorHex: colorHex, workspacePaths: workspacePaths, keywords: keywords)
+            _ = try engine.createProject(
+                name: name,
+                colorHex: colorHex,
+                workspacePaths: workspacePaths,
+                keywords: keywords,
+                associatedApps: associatedApps
+            )
             lastErrorMessage = nil
+            dataVersion &+= 1
             refresh()
         } catch {
             lastErrorMessage = error.localizedDescription
         }
     }
 
-    func updateProject(id: UUID, name: String, colorHex: String, workspacePaths: [String], keywords: [String]) {
+    func updateProject(
+        id: UUID,
+        name: String,
+        colorHex: String,
+        workspacePaths: [String],
+        keywords: [String],
+        associatedApps: [String]
+    ) {
         do {
             _ = try engine.updateProject(
                 id: id,
                 name: name,
                 colorHex: colorHex,
                 workspacePaths: workspacePaths,
-                keywords: keywords
+                keywords: keywords,
+                associatedApps: associatedApps
             )
             lastErrorMessage = nil
+            dataVersion &+= 1
             refresh()
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -172,6 +234,7 @@ final class AppViewModel {
         do {
             try engine.deleteProject(id: id)
             lastErrorMessage = nil
+            dataVersion &+= 1
             refresh()
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -187,6 +250,7 @@ final class AppViewModel {
                 _ = try engine.startProject(projectId: id, source: .manual, exclusive: false)
             }
             lastErrorMessage = nil
+            dataVersion &+= 1
             refresh()
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -197,6 +261,7 @@ final class AppViewModel {
         do {
             _ = try engine.startProject(projectId: id, source: .manual, exclusive: true)
             lastErrorMessage = nil
+            dataVersion &+= 1
             refresh()
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -207,6 +272,7 @@ final class AppViewModel {
         do {
             _ = try engine.stopProject(projectId: id, reason: .manual)
             lastErrorMessage = nil
+            dataVersion &+= 1
             refresh()
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -217,6 +283,7 @@ final class AppViewModel {
         do {
             _ = try engine.stopAll(reason: .manual)
             lastErrorMessage = nil
+            dataVersion &+= 1
             refresh()
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -227,6 +294,7 @@ final class AppViewModel {
         do {
             _ = try engine.resumeFromOffer()
             lastErrorMessage = nil
+            dataVersion &+= 1
             refresh()
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -236,5 +304,92 @@ final class AppViewModel {
     func dismissResumeOffer() {
         engine.dismissResumeOffer()
         refresh()
+    }
+
+    func undoAutoResume(projectIds: [UUID]) {
+        do {
+            try engine.undoAutoResume(projectIds: projectIds)
+            recentAutoResume = nil
+            lastErrorMessage = nil
+            dataVersion &+= 1
+            refresh()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func dismissAutoResumeBanner() {
+        recentAutoResume = nil
+    }
+
+    // MARK: - Phase 2: Logs & Settings Actions
+
+    func fetchLogs(from startDate: Date, toInclusive endDate: Date, projectId: UUID? = nil) -> LogsReport {
+        do {
+            return try engine.logsReport(from: startDate, toInclusive: endDate, projectId: projectId)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return LogsReport(
+                fromDateKey: LogAnalytics.dateKey(for: startDate),
+                toDateKey: LogAnalytics.dateKey(for: endDate),
+                totalSeconds: 0,
+                activeDays: 0,
+                averageActiveDaySeconds: 0,
+                dailySummaries: [],
+                projectTotals: [],
+                sessions: []
+            )
+        }
+    }
+
+    func addManualSession(projectId: UUID, startedAt: Date, endedAt: Date, note: String?) {
+        do {
+            _ = try engine.addManualSession(projectId: projectId, startedAt: startedAt, endedAt: endedAt, note: note)
+            lastErrorMessage = nil
+            dataVersion &+= 1
+            refresh()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func updateSession(sessionId: UUID, projectId: UUID?, startedAt: Date?, endedAt: Date?, note: String?) {
+        do {
+            _ = try engine.updateSession(sessionId: sessionId, projectId: projectId, startedAt: startedAt, endedAt: endedAt, note: note)
+            lastErrorMessage = nil
+            dataVersion &+= 1
+            refresh()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func deleteSession(sessionId: UUID) {
+        do {
+            try engine.deleteSession(sessionId: sessionId)
+            lastErrorMessage = nil
+            dataVersion &+= 1
+            refresh()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func updateSettings(_ newSettings: AutoControlSettings) {
+        do {
+            _ = try engine.updateSettings(newSettings)
+            lastErrorMessage = nil
+            refresh()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func runningRegularAppNames() -> [String] {
+        let names = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap(\.localizedName)
+            .filter { !$0.isEmpty && $0 != "TaskTimer" }
+        return Array(Set(names)).sorted()
     }
 }

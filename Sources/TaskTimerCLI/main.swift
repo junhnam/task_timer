@@ -15,6 +15,8 @@ struct TaskTimerCLIMain {
             runStatus(args: Array(args.dropFirst()))
         case "projects":
             runProjects()
+        case "logs":
+            runLogs(args: Array(args.dropFirst()))
         case "start":
             runStart(args: Array(args.dropFirst()))
         case "stop":
@@ -42,6 +44,7 @@ struct TaskTimerCLIMain {
         Usage:
           task-timer status [--json]
           task-timer projects
+          task-timer logs [--today | --days <n> | --date YYYY-MM-DD] [--json]
           task-timer start <project-name> [--exclusive] [--path <dir>] [--keyword <word>]
           task-timer stop [<project-name> | --all]
           task-timer resume
@@ -89,6 +92,67 @@ struct TaskTimerCLIMain {
             let status = try client.request(method: "GET", path: "/api/v1/status", body: Optional<Int>.none, responseType: TimerStatusSnapshot.self)
             for p in status.projects {
                 print("\(p.project.name)\t\(p.formattedTotal)\t\(p.totalSeconds)s")
+            }
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func runLogs(args: [String]) {
+        let calendar = Calendar.current
+        let today = Date()
+        var fromDate = today
+        var toDate = today
+
+        var i = 0
+        while i < args.count {
+            if args[i] == "--days", i + 1 < args.count, let days = Int(args[i + 1]), days >= 1 {
+                fromDate = calendar.date(byAdding: .day, value: -(days - 1), to: today) ?? today
+                toDate = today
+                i += 2
+            } else if args[i] == "--date", i + 1 < args.count, let parsed = LogAnalytics.parseDateKey(args[i + 1]) {
+                fromDate = parsed
+                toDate = parsed
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+
+        let fromKey = LogAnalytics.dateKey(for: fromDate)
+        let toKey = LogAnalytics.dateKey(for: toDate)
+        let client = LocalAPIClient()
+        do {
+            let report = try client.request(
+                method: "GET",
+                path: "/api/v1/logs?from=\(fromKey)&to=\(toKey)",
+                body: Optional<Int>.none,
+                responseType: LogsReport.self
+            )
+            if args.contains("--json") {
+                let data = try TaskTimerJSON.makeEncoder().encode(report)
+                print(String(data: data, encoding: .utf8) ?? "{}")
+                return
+            }
+            print("Logs: \(report.fromDateKey) .. \(report.toDateKey)")
+            print("Total: \(report.formattedTotal) (\(report.totalSeconds)s) | Active days: \(report.activeDays)")
+            print("\nBy Day:")
+            for day in report.dailySummaries {
+                let breakdown = day.byProject.map { "\($0.projectName)=\($0.formattedTotal)" }.joined(separator: ", ")
+                let detail = breakdown.isEmpty ? "-" : breakdown
+                print("  \(day.dateKey)  \(day.formattedTotal)  (\(detail))")
+            }
+            if !report.sessions.isEmpty {
+                let tf = DateFormatter()
+                tf.dateFormat = "MM-dd HH:mm:ss"
+                print("\nSessions (\(report.sessions.count)):")
+                for entry in report.sessions {
+                    let startStr = tf.string(from: entry.session.startedAt)
+                    let endStr = entry.session.endedAt.map { tf.string(from: $0) } ?? "running"
+                    let reason = entry.session.stopReason?.rawValue ?? (entry.isRunning ? "running" : "-")
+                    print("  \(startStr) - \(endStr)  \(entry.formattedDuration)  [\(entry.projectName)] (\(entry.session.triggerSource.rawValue)/\(reason))")
+                }
             }
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)

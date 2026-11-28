@@ -60,11 +60,17 @@ public final class SQLiteStore: @unchecked Sendable {
                     color_hex TEXT NOT NULL,
                     workspace_paths TEXT NOT NULL DEFAULT '[]',
                     keywords TEXT NOT NULL DEFAULT '[]',
+                    associated_apps TEXT NOT NULL DEFAULT '[]',
                     is_archived INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
                 """)
+
+            // Non-destructive migration for Phase 1 databases lacking `associated_apps`
+            if !(try tableHasColumn(table: "projects", column: "associated_apps")) {
+                try exec("ALTER TABLE projects ADD COLUMN associated_apps TEXT NOT NULL DEFAULT '[]';")
+            }
 
             try exec("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_name_lower
@@ -90,7 +96,26 @@ public final class SQLiteStore: @unchecked Sendable {
             try exec("CREATE INDEX IF NOT EXISTS idx_sessions_project ON time_sessions (project_id);")
             try exec("CREATE INDEX IF NOT EXISTS idx_sessions_open ON time_sessions (ended_at);")
             try exec("CREATE INDEX IF NOT EXISTS idx_sessions_conv ON time_sessions (ai_conversation_id);")
+            try exec("CREATE INDEX IF NOT EXISTS idx_sessions_started ON time_sessions (started_at);")
+
+            try exec("""
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """)
         }
+    }
+
+    private func tableHasColumn(table: String, column: String) throws -> Bool {
+        let stmt = try prepare("PRAGMA table_info(\(table));")
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let name = columnText(stmt, 1), name == column {
+                return true
+            }
+        }
+        return false
     }
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
@@ -146,13 +171,44 @@ public final class SQLiteStore: @unchecked Sendable {
         return String(cString: cStr)
     }
 
+    // MARK: - Settings
+
+    public func loadSettings() throws -> AutoControlSettings? {
+        try withLock {
+            let stmt = try prepare("SELECT value FROM app_settings WHERE key = 'auto_control_settings' LIMIT 1;")
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_step(stmt) == SQLITE_ROW,
+               let text = columnText(stmt, 0),
+               let data = text.data(using: .utf8) {
+                return try? decoder.decode(AutoControlSettings.self, from: data)
+            }
+            return nil
+        }
+    }
+
+    public func saveSettings(_ settings: AutoControlSettings) throws {
+        try withLock {
+            let data = try encoder.encode(settings)
+            let text = String(data: data, encoding: .utf8) ?? "{}"
+            let stmt = try prepare("""
+                INSERT INTO app_settings (key, value) VALUES ('auto_control_settings', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, text, -1, sqliteTransient)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw TaskTimerError.databaseError(lastErrorMessage())
+            }
+        }
+    }
+
     // MARK: - Projects
 
     public func fetchProjects(includeArchived: Bool = false) throws -> [Project] {
         try withLock {
             let sql = includeArchived
-                ? "SELECT id, name, color_hex, workspace_paths, keywords, is_archived, created_at, updated_at FROM projects ORDER BY created_at ASC;"
-                : "SELECT id, name, color_hex, workspace_paths, keywords, is_archived, created_at, updated_at FROM projects WHERE is_archived = 0 ORDER BY created_at ASC;"
+                ? "SELECT id, name, color_hex, workspace_paths, keywords, associated_apps, is_archived, created_at, updated_at FROM projects ORDER BY created_at ASC;"
+                : "SELECT id, name, color_hex, workspace_paths, keywords, associated_apps, is_archived, created_at, updated_at FROM projects WHERE is_archived = 0 ORDER BY created_at ASC;"
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
 
@@ -169,7 +225,7 @@ public final class SQLiteStore: @unchecked Sendable {
     public func fetchProject(id: UUID) throws -> Project? {
         try withLock {
             let stmt = try prepare("""
-                SELECT id, name, color_hex, workspace_paths, keywords, is_archived, created_at, updated_at
+                SELECT id, name, color_hex, workspace_paths, keywords, associated_apps, is_archived, created_at, updated_at
                 FROM projects WHERE id = ? LIMIT 1;
                 """)
             defer { sqlite3_finalize(stmt) }
@@ -184,7 +240,7 @@ public final class SQLiteStore: @unchecked Sendable {
     public func fetchProject(named name: String) throws -> Project? {
         try withLock {
             let stmt = try prepare("""
-                SELECT id, name, color_hex, workspace_paths, keywords, is_archived, created_at, updated_at
+                SELECT id, name, color_hex, workspace_paths, keywords, associated_apps, is_archived, created_at, updated_at
                 FROM projects WHERE LOWER(name) = LOWER(?) LIMIT 1;
                 """)
             defer { sqlite3_finalize(stmt) }
@@ -199,8 +255,8 @@ public final class SQLiteStore: @unchecked Sendable {
     public func insertProject(_ project: Project) throws {
         try withLock {
             let stmt = try prepare("""
-                INSERT INTO projects (id, name, color_hex, workspace_paths, keywords, is_archived, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                INSERT INTO projects (id, name, color_hex, workspace_paths, keywords, associated_apps, is_archived, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """)
             defer { sqlite3_finalize(stmt) }
 
@@ -209,9 +265,10 @@ public final class SQLiteStore: @unchecked Sendable {
             sqlite3_bind_text(stmt, 3, project.colorHex, -1, sqliteTransient)
             sqlite3_bind_text(stmt, 4, encodeStringArray(project.workspacePaths), -1, sqliteTransient)
             sqlite3_bind_text(stmt, 5, encodeStringArray(project.keywords), -1, sqliteTransient)
-            sqlite3_bind_int(stmt, 6, project.isArchived ? 1 : 0)
-            sqlite3_bind_double(stmt, 7, project.createdAt.timeIntervalSince1970)
-            sqlite3_bind_double(stmt, 8, project.updatedAt.timeIntervalSince1970)
+            sqlite3_bind_text(stmt, 6, encodeStringArray(project.associatedApps), -1, sqliteTransient)
+            sqlite3_bind_int(stmt, 7, project.isArchived ? 1 : 0)
+            sqlite3_bind_double(stmt, 8, project.createdAt.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 9, project.updatedAt.timeIntervalSince1970)
 
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_CONSTRAINT {
@@ -227,7 +284,7 @@ public final class SQLiteStore: @unchecked Sendable {
         try withLock {
             let stmt = try prepare("""
                 UPDATE projects
-                SET name = ?, color_hex = ?, workspace_paths = ?, keywords = ?, is_archived = ?, updated_at = ?
+                SET name = ?, color_hex = ?, workspace_paths = ?, keywords = ?, associated_apps = ?, is_archived = ?, updated_at = ?
                 WHERE id = ?;
                 """)
             defer { sqlite3_finalize(stmt) }
@@ -236,9 +293,10 @@ public final class SQLiteStore: @unchecked Sendable {
             sqlite3_bind_text(stmt, 2, project.colorHex, -1, sqliteTransient)
             sqlite3_bind_text(stmt, 3, encodeStringArray(project.workspacePaths), -1, sqliteTransient)
             sqlite3_bind_text(stmt, 4, encodeStringArray(project.keywords), -1, sqliteTransient)
-            sqlite3_bind_int(stmt, 5, project.isArchived ? 1 : 0)
-            sqlite3_bind_double(stmt, 6, project.updatedAt.timeIntervalSince1970)
-            sqlite3_bind_text(stmt, 7, project.id.uuidString, -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 5, encodeStringArray(project.associatedApps), -1, sqliteTransient)
+            sqlite3_bind_int(stmt, 6, project.isArchived ? 1 : 0)
+            sqlite3_bind_double(stmt, 7, project.updatedAt.timeIntervalSince1970)
+            sqlite3_bind_text(stmt, 8, project.id.uuidString, -1, sqliteTransient)
 
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_CONSTRAINT {
@@ -270,15 +328,17 @@ public final class SQLiteStore: @unchecked Sendable {
         }
         let paths = decodeStringArray(columnText(stmt, 3) ?? "[]")
         let keywords = decodeStringArray(columnText(stmt, 4) ?? "[]")
-        let isArchived = sqlite3_column_int(stmt, 5) != 0
-        let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
-        let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7))
+        let associatedApps = decodeStringArray(columnText(stmt, 5) ?? "[]")
+        let isArchived = sqlite3_column_int(stmt, 6) != 0
+        let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7))
+        let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8))
         return Project(
             id: id,
             name: name,
             colorHex: colorHex,
             workspacePaths: paths,
             keywords: keywords,
+            associatedApps: associatedApps,
             isArchived: isArchived,
             createdAt: createdAt,
             updatedAt: updatedAt
@@ -329,6 +389,75 @@ public final class SQLiteStore: @unchecked Sendable {
                 sqlite3_bind_null(stmt, 11)
             }
 
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw TaskTimerError.databaseError(lastErrorMessage())
+            }
+        }
+    }
+
+    public func fetchSession(id: UUID) throws -> TimeSession? {
+        try withLock {
+            let stmt = try prepare("""
+                SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
+                       duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                FROM time_sessions WHERE id = ? LIMIT 1;
+                """)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                return readSessionRow(stmt)
+            }
+            return nil
+        }
+    }
+
+    public func updateSession(_ session: TimeSession) throws {
+        try withLock {
+            let stmt = try prepare("""
+                UPDATE time_sessions
+                SET project_id = ?, is_pending = ?, started_at = ?, ended_at = ?,
+                    last_heartbeat_at = ?, duration_seconds = ?, stop_reason = ?, note = ?
+                WHERE id = ?;
+                """)
+            defer { sqlite3_finalize(stmt) }
+
+            if let pid = session.projectId {
+                sqlite3_bind_text(stmt, 1, pid.uuidString, -1, sqliteTransient)
+            } else {
+                sqlite3_bind_null(stmt, 1)
+            }
+            sqlite3_bind_int(stmt, 2, session.isPending ? 1 : 0)
+            sqlite3_bind_double(stmt, 3, session.startedAt.timeIntervalSince1970)
+            if let endedAt = session.endedAt {
+                sqlite3_bind_double(stmt, 4, endedAt.timeIntervalSince1970)
+            } else {
+                sqlite3_bind_null(stmt, 4)
+            }
+            sqlite3_bind_double(stmt, 5, session.lastHeartbeatAt.timeIntervalSince1970)
+            sqlite3_bind_int(stmt, 6, Int32(max(0, session.durationSeconds)))
+            if let stopReason = session.stopReason {
+                sqlite3_bind_text(stmt, 7, stopReason.rawValue, -1, sqliteTransient)
+            } else {
+                sqlite3_bind_null(stmt, 7)
+            }
+            if let note = session.note {
+                sqlite3_bind_text(stmt, 8, note, -1, sqliteTransient)
+            } else {
+                sqlite3_bind_null(stmt, 8)
+            }
+            sqlite3_bind_text(stmt, 9, session.id.uuidString, -1, sqliteTransient)
+
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw TaskTimerError.databaseError(lastErrorMessage())
+            }
+        }
+    }
+
+    public func deleteSession(id: UUID) throws {
+        try withLock {
+            let stmt = try prepare("DELETE FROM time_sessions WHERE id = ?;")
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw TaskTimerError.databaseError(lastErrorMessage())
             }
@@ -389,6 +518,23 @@ public final class SQLiteStore: @unchecked Sendable {
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw TaskTimerError.databaseError(lastErrorMessage())
             }
+        }
+    }
+
+    public func fetchLatestProjectId(forConversationId conversationId: String) throws -> UUID? {
+        try withLock {
+            let stmt = try prepare("""
+                SELECT project_id FROM time_sessions
+                WHERE ai_conversation_id = ? AND project_id IS NOT NULL
+                ORDER BY started_at DESC LIMIT 1;
+                """)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, conversationId, -1, sqliteTransient)
+            if sqlite3_step(stmt) == SQLITE_ROW,
+               let idStr = columnText(stmt, 0) {
+                return UUID(uuidString: idStr)
+            }
+            return nil
         }
     }
 
@@ -456,6 +602,50 @@ public final class SQLiteStore: @unchecked Sendable {
             if let projectId {
                 sqlite3_bind_text(stmt, 1, projectId.uuidString, -1, sqliteTransient)
             }
+            var results: [TimeSession] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let session = readSessionRow(stmt) {
+                    results.append(session)
+                }
+            }
+            return results
+        }
+    }
+
+    /// Fetch sessions overlapping the half-open interval [from, to).
+    public func fetchSessionsOverlapping(from: Date, to: Date, projectId: UUID? = nil) throws -> [TimeSession] {
+        try withLock {
+            let sql: String
+            if projectId != nil {
+                sql = """
+                    SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
+                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                    FROM time_sessions
+                    WHERE project_id = ?
+                      AND started_at < ?
+                      AND (ended_at IS NULL OR ended_at > ?)
+                    ORDER BY started_at DESC;
+                    """
+            } else {
+                sql = """
+                    SELECT id, project_id, is_pending, started_at, ended_at, last_heartbeat_at,
+                           duration_seconds, trigger_source, stop_reason, ai_conversation_id, note
+                    FROM time_sessions
+                    WHERE started_at < ?
+                      AND (ended_at IS NULL OR ended_at > ?)
+                    ORDER BY started_at DESC;
+                    """
+            }
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            var idx: Int32 = 1
+            if let projectId {
+                sqlite3_bind_text(stmt, idx, projectId.uuidString, -1, sqliteTransient)
+                idx += 1
+            }
+            sqlite3_bind_double(stmt, idx, to.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, idx + 1, from.timeIntervalSince1970)
+
             var results: [TimeSession] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let session = readSessionRow(stmt) {
