@@ -43,6 +43,16 @@ cp -R dist/TaskTimer.app /Applications/
 cp dist/task-timer /usr/local/bin/task-timer
 ```
 
+### Launch at Login (Autostart)
+
+Enable or disable automatic launch on macOS login via LaunchAgents:
+
+```bash
+bash scripts/autostart.sh enable
+bash scripts/autostart.sh status
+bash scripts/autostart.sh disable
+```
+
 ## CLI Usage
 
 ```bash

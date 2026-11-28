@@ -15,6 +15,7 @@
 
 - [x] この Mac へ `TaskTimer.app` / `task-timer` CLI 配置・実機起動確認
 - [x] Antigravity CLI に `task-timer` フック＆MCP を接続・`ai-hub doctor` 問題 0 確認
+- [x] ログイン時自動起動（LaunchAgent `com.tasktimer.app`）の設定・`scripts/autostart.sh` 追加
 - [x] GitHub 公開リポジトリ `junhnam/task_timer` 作成・push
 
 ## Phase 2: 将来拡張
