@@ -299,6 +299,11 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 return jsonResponse(201, project)
 
             case ("GET", "/api/v1/logs"):
+                let projectId = request.queryItems["projectId"].flatMap(UUID.init(uuidString:))
+                if request.queryItems["period"] == "all" {
+                    let report = try engine.allTimeLogsReport(projectId: projectId)
+                    return jsonResponse(200, report)
+                }
                 let today = Date()
                 let fromDate = request.queryItems["from"].flatMap { LogAnalytics.parseDateKey($0) } ?? today
                 let toDate = request.queryItems["to"].flatMap { LogAnalytics.parseDateKey($0) } ?? fromDate
@@ -306,7 +311,6 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 guard daySpan <= 366 else {
                     return jsonResponse(400, APIErrorResponse(error: "Date range must not exceed 366 days"))
                 }
-                let projectId = request.queryItems["projectId"].flatMap(UUID.init(uuidString:))
                 let report = try engine.logsReport(from: fromDate, toInclusive: toDate, projectId: projectId)
                 return jsonResponse(200, report)
 

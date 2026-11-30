@@ -738,6 +738,45 @@ public final class SQLiteStore: @unchecked Sendable {
         }
     }
 
+    /// Returns the most recent activity timestamp per project (for sorting recently used projects to the top).
+    public func fetchLastActivityByProject() throws -> [UUID: Date] {
+        try withLock {
+            let stmt = try prepare("""
+                SELECT project_id, MAX(COALESCE(ended_at, last_heartbeat_at, started_at))
+                FROM time_sessions
+                WHERE project_id IS NOT NULL
+                GROUP BY project_id;
+                """)
+            defer { sqlite3_finalize(stmt) }
+            var map: [UUID: Date] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let pidStr = columnText(stmt, 0),
+                   let pid = UUID(uuidString: pidStr),
+                   sqlite3_column_type(stmt, 1) != SQLITE_NULL {
+                    map[pid] = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1))
+                }
+            }
+            return map
+        }
+    }
+
+    public func fetchEarliestSessionDate(projectId: UUID? = nil) throws -> Date? {
+        try withLock {
+            let sql = projectId != nil
+                ? "SELECT MIN(started_at) FROM time_sessions WHERE project_id = ?;"
+                : "SELECT MIN(started_at) FROM time_sessions;"
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            if let projectId {
+                sqlite3_bind_text(stmt, 1, projectId.uuidString, -1, sqliteTransient)
+            }
+            if sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL {
+                return Date(timeIntervalSince1970: sqlite3_column_double(stmt, 0))
+            }
+            return nil
+        }
+    }
+
     public func fetchSessions(projectId: UUID? = nil) throws -> [TimeSession] {
         try withLock {
             let sql: String

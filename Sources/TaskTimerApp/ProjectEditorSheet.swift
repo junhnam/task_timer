@@ -64,7 +64,7 @@ struct ProjectEditorSheet: View {
                 Text("カラー")
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(26), spacing: 8), count: 8), alignment: .leading, spacing: 8) {
                     ForEach(ProjectColorPalette.colors, id: \.self) { hex in
                         Circle()
                             .fill(Color(hex: hex))

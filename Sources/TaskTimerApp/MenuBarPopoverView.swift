@@ -7,6 +7,16 @@ struct MenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
 
     @State private var quickProjectName: String = ""
+    @State private var searchText: String = ""
+
+    private var filteredProjects: [ProjectSummary] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return viewModel.snapshot.projects }
+        return viewModel.snapshot.projects.filter { summary in
+            summary.project.name.lowercased().contains(query)
+                || summary.project.keywords.contains(where: { $0.lowercased().contains(query) })
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -158,16 +168,46 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
-            // Projects list
+            // Quick search when multiple projects exist (never omits any project)
+            if viewModel.snapshot.projects.count >= 5 {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("プロジェクトを検索 (\(viewModel.snapshot.projects.count)件)...", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            // Projects list (sorted: running first -> most recently used at top)
             if viewModel.snapshot.projects.isEmpty {
                 Text("プロジェクトがまだありません。下から作成してください。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else if filteredProjects.isEmpty {
+                Text("「\(searchText)」に一致するプロジェクトはありません")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             } else {
                 ScrollView {
                     VStack(spacing: 4) {
-                        ForEach(viewModel.snapshot.projects) { summary in
+                        ForEach(filteredProjects) { summary in
                             HStack(spacing: 8) {
                                 Circle()
                                     .fill(Color(hex: summary.project.colorHex))
@@ -208,7 +248,7 @@ struct MenuBarPopoverView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 220)
+                .frame(maxHeight: 240)
             }
 
             Divider()

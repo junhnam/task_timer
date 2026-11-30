@@ -279,6 +279,7 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable {
     public let activeElapsedSeconds: Int
     public let isAIWorking: Bool
     public let triggerSource: TriggerSource?
+    public let lastUsedAt: Date?
 
     public var formattedTotal: String {
         DurationFormatter.format(totalSeconds)
@@ -294,7 +295,8 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable {
         isRunning: Bool,
         activeElapsedSeconds: Int,
         isAIWorking: Bool,
-        triggerSource: TriggerSource?
+        triggerSource: TriggerSource?,
+        lastUsedAt: Date? = nil
     ) {
         self.project = project
         self.totalSeconds = totalSeconds
@@ -302,6 +304,7 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable {
         self.activeElapsedSeconds = activeElapsedSeconds
         self.isAIWorking = isAIWorking
         self.triggerSource = triggerSource
+        self.lastUsedAt = lastUsedAt
     }
 }
 
@@ -537,21 +540,58 @@ public enum DurationFormatter {
 }
 
 public enum ProjectColorPalette {
+    /// Curated distinct 16-color palette for the first 16 projects;
+    /// beyond index 15, golden-angle HSL dispersion generates well-separated colors indefinitely.
     public static let colors: [String] = [
-        "#2563EB",
-        "#059669",
-        "#D97706",
-        "#DC2626",
-        "#7C3AED",
-        "#0891B2",
-        "#DB2777",
-        "#4F46E5"
+        "#2563EB", // Blue
+        "#059669", // Emerald
+        "#D97706", // Amber
+        "#DC2626", // Red
+        "#7C3AED", // Violet
+        "#0891B2", // Cyan
+        "#DB2777", // Pink
+        "#4F46E5", // Indigo
+        "#65A30D", // Lime
+        "#EA580C", // Orange
+        "#0D9488", // Teal
+        "#9333EA", // Purple
+        "#E11D48", // Rose
+        "#0284C7", // Sky
+        "#CA8A04", // Yellow
+        "#475569"  // Slate
     ]
 
     public static var defaultColorHex: String { colors[0] }
 
     public static func colorHex(forIndex index: Int) -> String {
-        colors[abs(index) % colors.count]
+        let idx = abs(index)
+        if idx < colors.count {
+            return colors[idx]
+        }
+        // Golden-angle hue dispersion (137.508 deg) so consecutive projects never collide visually
+        let hue = (Double(idx) * 137.508).truncatingRemainder(dividingBy: 360.0) / 360.0
+        let saturation = (idx % 2 == 0) ? 0.68 : 0.56
+        let lightness = (idx % 3 == 0) ? 0.46 : ((idx % 3 == 1) ? 0.52 : 0.40)
+        return hslToHex(h: hue, s: saturation, l: lightness)
+    }
+
+    private static func hslToHex(h: Double, s: Double, l: Double) -> String {
+        let c = (1.0 - abs(2.0 * l - 1.0)) * s
+        let x = c * (1.0 - abs((h * 6.0).truncatingRemainder(dividingBy: 2.0) - 1.0))
+        let m = l - c / 2.0
+        let (r1, g1, b1): (Double, Double, Double)
+        switch h * 6.0 {
+        case 0..<1: (r1, g1, b1) = (c, x, 0)
+        case 1..<2: (r1, g1, b1) = (x, c, 0)
+        case 2..<3: (r1, g1, b1) = (0, c, x)
+        case 3..<4: (r1, g1, b1) = (0, x, c)
+        case 4..<5: (r1, g1, b1) = (x, 0, c)
+        default:    (r1, g1, b1) = (c, 0, x)
+        }
+        let r = Int(round((r1 + m) * 255.0))
+        let g = Int(round((g1 + m) * 255.0))
+        let b = Int(round((b1 + m) * 255.0))
+        return String(format: "#%02X%02X%02X", max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
     }
 }
 

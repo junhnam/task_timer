@@ -421,6 +421,25 @@ final class AppViewModel {
         }
     }
 
+    func fetchAllTimeLogs(projectId: UUID? = nil) -> LogsReport {
+        do {
+            return try engine.allTimeLogsReport(projectId: projectId)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            let todayKey = LogAnalytics.dateKey(for: Date())
+            return LogsReport(
+                fromDateKey: todayKey,
+                toDateKey: todayKey,
+                totalSeconds: 0,
+                activeDays: 0,
+                averageActiveDaySeconds: 0,
+                dailySummaries: [],
+                projectTotals: [],
+                sessions: []
+            )
+        }
+    }
+
     func addManualSession(projectId: UUID, startedAt: Date, endedAt: Date, note: String?, summaryItems: [String]) {
         do {
             _ = try engine.addManualSession(

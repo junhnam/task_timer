@@ -299,6 +299,19 @@ public final class TimerEngine: @unchecked Sendable {
         }
     }
 
+    /// Builds an all-time report spanning from the earliest recorded session to today without omitting any project.
+    public func allTimeLogsReport(
+        projectId: UUID? = nil,
+        calendar: Calendar = .current
+    ) throws -> LogsReport {
+        try withLock {
+            let now = clock.now
+            let earliest = try store.fetchEarliestSessionDate(projectId: projectId) ?? now
+            let fromDate = min(earliest, now)
+            return try logsReport(from: fromDate, toInclusive: now, projectId: projectId, calendar: calendar)
+        }
+    }
+
     @discardableResult
     public func addManualSession(
         projectId: UUID,
@@ -1225,10 +1238,11 @@ public final class TimerEngine: @unchecked Sendable {
             let now = clock.now
             let projects = try store.fetchProjects(includeArchived: false)
             let closedDurations = try store.fetchClosedDurationByProject()
+            let lastActivityMap = try store.fetchLastActivityByProject()
             let projectMap = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
 
             var activeSnapshots: [ActiveSessionSnapshot] = []
-            var activeElapsedByProject: [UUID: (elapsed: Int, isAIWorking: Bool, source: TriggerSource)] = [:]
+            var activeElapsedByProject: [UUID: (elapsed: Int, isAIWorking: Bool, source: TriggerSource, lastActivity: Date)] = [:]
 
             for (_, runtime) in activeRuntimes {
                 let elapsed = max(0, Int(floor(now.timeIntervalSince(runtime.session.startedAt))))
@@ -1247,8 +1261,10 @@ public final class TimerEngine: @unchecked Sendable {
                     remainingIdle = nil
                 }
 
+                let runtimeLatest = max(runtime.session.startedAt, max(runtime.lastUserActivityAt, runtime.lastAIActivityAt ?? runtime.session.startedAt))
+
                 if let pid = runtime.session.projectId, let project = projectMap[pid] {
-                    activeElapsedByProject[pid] = (elapsed, isAIWorking, runtime.session.triggerSource)
+                    activeElapsedByProject[pid] = (elapsed, isAIWorking, runtime.session.triggerSource, runtimeLatest)
                     activeSnapshots.append(
                         ActiveSessionSnapshot(
                             sessionId: runtime.session.id,
@@ -1285,7 +1301,7 @@ public final class TimerEngine: @unchecked Sendable {
                 }
             }
 
-            activeSnapshots.sort { $0.startedAt < $1.startedAt }
+            activeSnapshots.sort { $0.startedAt > $1.startedAt }
 
             var summaries: [ProjectSummary] = []
             var grandTotal = 0
@@ -1295,6 +1311,12 @@ public final class TimerEngine: @unchecked Sendable {
                 let activeElapsed = activeInfo?.elapsed ?? 0
                 let total = closed + activeElapsed
                 grandTotal += total
+                let lastUsed: Date?
+                if let activeLast = activeInfo?.lastActivity {
+                    lastUsed = max(activeLast, lastActivityMap[project.id] ?? activeLast)
+                } else {
+                    lastUsed = lastActivityMap[project.id]
+                }
                 summaries.append(
                     ProjectSummary(
                         project: project,
@@ -1302,9 +1324,23 @@ public final class TimerEngine: @unchecked Sendable {
                         isRunning: activeInfo != nil,
                         activeElapsedSeconds: activeElapsed,
                         isAIWorking: activeInfo?.isAIWorking ?? false,
-                        triggerSource: activeInfo?.source
+                        triggerSource: activeInfo?.source,
+                        lastUsedAt: lastUsed
                     )
                 )
+            }
+
+            // Default ordering: currently running first, then most recently used projects at the very top
+            summaries.sort { lhs, rhs in
+                if lhs.isRunning != rhs.isRunning {
+                    return lhs.isRunning
+                }
+                let lhsDate = lhs.lastUsedAt ?? lhs.project.updatedAt
+                let rhsDate = rhs.lastUsedAt ?? rhs.project.updatedAt
+                if lhsDate != rhsDate {
+                    return lhsDate > rhsDate
+                }
+                return lhs.project.createdAt > rhs.project.createdAt
             }
 
             for snap in activeSnapshots where snap.isPending {

@@ -114,12 +114,17 @@ public enum LogAnalytics {
 
         let projectMap = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
 
+        let spanDays = calendar.dateComponents([.day], from: rangeStart, to: rangeEndExclusive).day ?? 0
+        let fillEmptyDays = spanDays <= 366
+
         var dayStarts: [Date] = []
-        var cursor = rangeStart
-        while cursor < rangeEndExclusive {
-            dayStarts.append(cursor)
-            guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
-            cursor = next
+        if fillEmptyDays {
+            var cursor = rangeStart
+            while cursor < rangeEndExclusive {
+                dayStarts.append(cursor)
+                guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+                cursor = next
+            }
         }
 
         var dailyProjectSeconds: [String: [UUID?: Int]] = [:]
@@ -222,6 +227,11 @@ public enum LogAnalytics {
                 }
                 return ProjectTaskSummaryGroup(projectId: pid, projectName: "未分類", colorHex: "#6B7280", items: items)
             }.sorted { (orderMap[$0.projectId] ?? 0) > (orderMap[$1.projectId] ?? 0) }
+        }
+
+        if !fillEmptyDays {
+            let activeKeys = Set(dailyProjectSeconds.keys).union(dailySessionIds.keys).sorted()
+            dayStarts = activeKeys.compactMap { parseDateKey($0, calendar: calendar) }
         }
 
         var dailySummaries: [DailyLogSummary] = []

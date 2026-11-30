@@ -1,7 +1,6 @@
 import Foundation
 import TaskTimerCore
 
-@main
 struct TaskTimerCLIMain {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
@@ -48,7 +47,7 @@ struct TaskTimerCLIMain {
         Usage:
           task-timer status [--json]
           task-timer projects
-          task-timer logs [--today | --days <n> | --date YYYY-MM-DD] [--json]
+          task-timer logs [--today | --days <n> | --date YYYY-MM-DD | --all] [--json]
           task-timer summarize <project-name> <bullet1> [bullet2...]
           task-timer sync [--repo <owner/repo-or-url>] [--status]
           task-timer start <project-name> [--exclusive] [--path <dir>] [--keyword <word>]
@@ -110,6 +109,7 @@ struct TaskTimerCLIMain {
         let today = Date()
         var fromDate = today
         var toDate = today
+        let isAllTime = args.contains("--all")
 
         var i = 0
         while i < args.count {
@@ -128,11 +128,12 @@ struct TaskTimerCLIMain {
 
         let fromKey = LogAnalytics.dateKey(for: fromDate)
         let toKey = LogAnalytics.dateKey(for: toDate)
+        let path = isAllTime ? "/api/v1/logs?period=all" : "/api/v1/logs?from=\(fromKey)&to=\(toKey)"
         let client = LocalAPIClient()
         do {
             let report = try client.request(
                 method: "GET",
-                path: "/api/v1/logs?from=\(fromKey)&to=\(toKey)",
+                path: path,
                 body: Optional<Int>.none,
                 responseType: LogsReport.self
             )
@@ -465,3 +466,5 @@ struct TaskTimerCLIMain {
         return nil
     }
 }
+
+TaskTimerCLIMain.main()
